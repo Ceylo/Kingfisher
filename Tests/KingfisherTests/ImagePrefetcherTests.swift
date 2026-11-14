@@ -80,32 +80,38 @@ class ImagePrefetcherTests: XCTestCase {
     }
     
     func testCancelPrefetching() {
-        let exp = expectation(description: #function)
-        let stubs = testURLs.map { delayedStub($0, data: testImageData) }
-        
+        let completed = expectation(description: "Prefetch cancelled")
+        let started = expectation(description: "Initial downloads started")
+        // Keep late URLProtocol requests from matching a later test's delayed stub.
+        let prefix = "https://kingfisher.test/prefetch-cancel/\(UUID().uuidString)"
+        let urls = testURLs.indices.map { URL(string: "\(prefix)/\($0)")! }
+        let stubs = urls.map { delayedStub($0, data: testImageData) }
+        defer { stubs.forEach { _ = $0.go() } }
+
         let maxConcurrentCount = 2
+        started.expectedFulfillmentCount = maxConcurrentCount
+        let modifier = DownloadStartObserver(onDownloadTaskStarted: { task in
+            XCTAssertNotNil(task)
+            started.fulfill()
+        })
         let prefetcher = ImagePrefetcher(
-            urls: testURLs,
-            options: [.waitForCache],
+            urls: urls,
+            options: [.waitForCache, .requestModifier(modifier)],
             completionHandler: { skippedResources, failedResources, completedResources in
                 XCTAssertEqual(skippedResources.count, 0)
-                XCTAssertEqual(failedResources.count, testURLs.count)
+                XCTAssertEqual(failedResources.count, urls.count)
                 XCTAssertEqual(completedResources.count, 0)
-                delay(0.1) { exp.fulfill() }
+                completed.fulfill()
             }
         )
-        
         prefetcher.maxConcurrentDownloads = maxConcurrentCount
-        
         prefetcher.start()
-        
-        DispatchQueue.main.async {
-            prefetcher.stop()
-            stubs.forEach { _ = $0.go() }
-        }
-        waitForExpectations(timeout: 3, handler: nil)
+
+        wait(for: [started], timeout: 3)
+        prefetcher.stop()
+        // stop() queues cancellation. Keep responses blocked until it completes.
+        wait(for: [completed], timeout: 3)
     }
-    
 
     func testPrefetcherCouldSkipCachedImages() {
         let exp = expectation(description: #function)
@@ -516,6 +522,98 @@ class ImagePrefetcherTests: XCTestCase {
         prefetcher.start()
 
         waitForExpectations(timeout: 3, handler: nil)
+    }
+
+    func testPrefetchReleasesSessionTaskAfterDownload() {
+        let downloadStarted = expectation(description: "Download started")
+        let completed = expectation(description: "Prefetch completed")
+        let url = URL(string: "https://example.com/prefetch-session-task")!
+        let delayedResponse = delayedStub(url, data: testImageData)
+        let downloader = ImageDownloader(name: "test.prefetcher.\(UUID().uuidString)")
+        let delegate = SessionTaskTrackingDelegate(started: downloadStarted)
+        downloader.delegate = delegate
+
+        let prefetcher = ImagePrefetcher(
+            urls: [url], options: [.downloader(downloader), .waitForCache],
+            completionHandler: { skipped, failed, successful in
+                XCTAssertTrue(skipped.isEmpty)
+                XCTAssertTrue(failed.isEmpty)
+                XCTAssertEqual(successful.count, 1)
+                completed.fulfill()
+            }
+        )
+        prefetcher.start()
+
+        wait(for: [downloadStarted], timeout: 3)
+        XCTAssertNotNil(delegate.sessionTask)
+        _ = delayedResponse.go()
+        wait(for: [completed], timeout: 3)
+        XCTAssertTrue(delegate.waitUntilSessionTaskReleased(), "A finished prefetch should release its session task.")
+        _ = prefetcher // keep the prefetcher, its manager and downloader alive for the duration of the test
+    }
+
+    func testPrefetchSkipsDiskCachedImageWithForcedExtension() {
+        let cache = ImageCache(name: UUID().uuidString)
+        defer { clearCaches([cache]) }
+        let url = testURLs[0]
+        let stored = expectation(description: "Stored on disk with forced extension")
+        cache.store(
+            testImage,
+            original: testImageData,
+            forKey: url.cacheKey,
+            forcedExtension: "heic",
+            toDisk: true
+        ) { _ in stored.fulfill() }
+        wait(for: [stored], timeout: 3)
+        cache.clearMemoryCache()
+
+        let completed = expectation(description: "Prefetch completed from disk cache")
+        let prefetcher = ImagePrefetcher(
+            urls: [url],
+            options: [.targetCache(cache), .forcedCacheFileExtension("heic")],
+            completionHandler: { skipped, failed, successful in
+                XCTAssertEqual(skipped.count, 1)
+                XCTAssertEqual(skipped.first?.downloadURL, url)
+                XCTAssertTrue(failed.isEmpty)
+                XCTAssertTrue(successful.isEmpty)
+                completed.fulfill()
+            }
+        )
+        prefetcher.start()
+        wait(for: [completed], timeout: 3)
+    }
+
+    func testPrefetchWithForcedExtensionAndAlsoPrefetchToMemoryLoadsIntoMemory() {
+        let cache = ImageCache(name: UUID().uuidString)
+        defer { clearCaches([cache]) }
+        let url = testURLs[0]
+        let stored = expectation(description: "Stored on disk with forced extension")
+        cache.store(
+            testImage,
+            original: testImageData,
+            forKey: url.cacheKey,
+            forcedExtension: "heic",
+            toDisk: true
+        ) { _ in stored.fulfill() }
+        wait(for: [stored], timeout: 3)
+        cache.clearMemoryCache()
+        XCTAssertFalse(cache.memoryStorage.isCached(forKey: url.cacheKey))
+
+        let completed = expectation(description: "Prefetch to memory completed")
+        let prefetcher = ImagePrefetcher(
+            urls: [url],
+            options: [.targetCache(cache), .forcedCacheFileExtension("heic"), .alsoPrefetchToMemory],
+            completionHandler: { skipped, failed, successful in
+                XCTAssertEqual(skipped.count, 1)
+                XCTAssertEqual(skipped.first?.downloadURL, url)
+                XCTAssertTrue(failed.isEmpty)
+                XCTAssertTrue(successful.isEmpty)
+                XCTAssertTrue(cache.memoryStorage.isCached(forKey: url.cacheKey))
+                completed.fulfill()
+            }
+        )
+        prefetcher.start()
+        wait(for: [completed], timeout: 3)
     }
 }
 

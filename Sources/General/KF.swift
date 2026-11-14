@@ -241,6 +241,27 @@ extension KF.Builder {
             completionHandler: resultHandler
         )
     }
+
+    /// Builds the image task request and sets it to the background image of a button's configuration.
+    /// - Parameter button: The button which loads the task and should be set with the image. It must have a
+    ///                     non-`nil` `configuration`.
+    /// - Returns: A task represents the image downloading, if initialized.
+    ///            This value is `nil` if the image is being loaded from cache.
+    ///
+    /// The image is set to `configuration.background.image` of the button. See
+    /// `KingfisherWrapper.setConfigurationBackgroundImage(with:placeholder:options:progressBlock:completionHandler:)`
+    /// for the requirements and the limitations.
+    @discardableResult
+    public func setConfigurationBackground(to button: UIButton) -> DownloadTask? {
+        let placeholderImage = placeholder as? KFCrossPlatformImage ?? nil
+        return button.kf.setConfigurationBackgroundImage(
+            with: source,
+            placeholder: placeholderImage,
+            parsedOptions: options,
+            progressBlock: progressBlock,
+            completionHandler: resultHandler
+        )
+    }
     #endif // end of canImport(UIKit)
     
     #if canImport(CarPlay) && !targetEnvironment(macCatalyst)
@@ -401,20 +422,6 @@ extension KF.Builder {
     ///
     public func keepCurrentImageWhileLoading(_ enabled: Bool = true) -> Self {
         options.keepCurrentImageWhileLoading = enabled
-        return self
-    }
-
-    /// Sets whether only the first frame from an animated image file should be loaded as a single image.
-    /// - Parameter enabled: Whether the only the first frame should be loaded.
-    /// - Returns: A ``KF/Builder`` with changes applied.
-    ///
-    /// Loading an animated images may take too much memory. It will be useful when you want to display a
-    /// static preview of the first frame from an animated image.
-    ///
-    /// This option will be ignored if the target image is not animated image data.
-    ///
-    public func onlyLoadFirstFrame(_ enabled: Bool = true) -> Self {
-        options.onlyLoadFirstFrame = enabled
         return self
     }
 }

@@ -2,6 +2,49 @@
 
 -----
 
+## [8.16.0 - Extension Cord](https://github.com/onevcat/Kingfisher/releases/tag/8.16.0) (2026-11-14)
+
+#### Add
+* Add `asyncCacheTypeCheck(_:)` and `forcedCacheFileExtension(_:)` to `KFOptionSetter`, and move `onlyLoadFirstFrame(_:)` there from `KF.Builder`, so both `KF.Builder` and `KFImage` can set these options without the `options` array. [#2614](https://github.com/onevcat/Kingfisher/pull/2614) @shubhransh-gupta
+
+#### Fix
+* {"Make a `nil` returned by an `ImageDownloadRequestModifier` interrupt the download with `.requestError(reason"=>".emptyRequest)` again for downloads through `KingfisherManager`, such as `kf.setImage`, `KFImage` and `ImagePrefetcher`. Since 8.11.0, these downloads ignored the `nil` and sent the original request. [#2623](https://github.com/onevcat/Kingfisher/pull/2623) @unaltolga"}
+* Keep `cancel()` and priority changes on a `DownloadTask` that is returned before the real task starts, for example with `.asyncCacheTypeCheck` or an `AsyncImageDownloadRequestModifier`. The calls are applied when the real task is linked, so a `KFImage` that disappears quickly no longer finishes its download. [#2619](https://github.com/onevcat/Kingfisher/pull/2619) [#2618](https://github.com/onevcat/Kingfisher/pull/2618) @shubhransh-gupta
+* Store the original image under the forced cache file extension when `.cacheOriginalImage` and `.forcedCacheFileExtension(_:)` are used with a processor, so the original is found again and not downloaded again. [#2612](https://github.com/onevcat/Kingfisher/pull/2612) @unaltolga
+* Make `ImagePrefetcher` use the forced cache file extension when it checks the disk cache, so an image that is already cached is not downloaded again. [#2617](https://github.com/onevcat/Kingfisher/pull/2617) @shubhransh-gupta
+* Call the completion handler of `cleanExpiredDiskCache(completion:)` when cleaning fails, so the async `cleanExpiredDiskCache()` and `cleanExpiredCache()` return. [#2621](https://github.com/onevcat/Kingfisher/pull/2621) @unaltolga
+* Fix code examples in the DocC articles that did not compile, including the `CacheSerializer`, `ImageProcessor`, `AsyncImageDownloadRequestModifier` and `AuthenticationChallengeResponsible` examples. [#2613](https://github.com/onevcat/Kingfisher/pull/2613) [#2616](https://github.com/onevcat/Kingfisher/pull/2616) @ZainnQureshii @shubhransh-gupta
+
+---
+
+## [8.15.0 - Control Freak](https://github.com/onevcat/Kingfisher/releases/tag/8.15.0) (2026-11-03)
+
+#### Add
+* Add an opt-in `.respectCacheControl` option and `KF.Builder.respectCacheControl()` to honor the response `Cache-Control` header when an image is stored. `no-store` stores nothing and removes an entry cached earlier under the same key; `max-age` minus the `Age` header caps the expiration of both cache layers, never beyond the configured one. The response is available as `ImageLoadingResult.response`. The cap applies to the entries stored for that response only; an image processed later from a cached original gets the regular expiration. [#2609](https://github.com/onevcat/Kingfisher/pull/2609) [#2603](https://github.com/onevcat/Kingfisher/pull/2603) [#2507](https://github.com/onevcat/Kingfisher/issues/2507) @feather2222 @buscarini
+* Mark all `KingfisherWrapper` stored-property setters on image views, `NSTextAttachment`, and `PHLivePhotoView` as `nonmutating`, so a `let` copy of the wrapper can configure the view, the same as the button and `CPListItem` extensions. [#2607](https://github.com/onevcat/Kingfisher/pull/2607) [#2601](https://github.com/onevcat/Kingfisher/pull/2601) @sereivoanyong
+
+#### Fix
+* Deliver the final completion on `options.callbackQueue` when `waitForCache` and `cacheOriginalImage` are used with a processor. The original image disk write reported back on the cache I/O queue, which could run the completion off the callback queue, or drop it when the two store callbacks raced in `CacheCallbackCoordinator`. A store that reports back synchronously no longer trips an assertion. [#2611](https://github.com/onevcat/Kingfisher/pull/2611) @onevcat
+* Fix the Progressive JPEG demo so that toggling Disable Blur or Disable Fastest Scan downloads the image again with the new options. [#2608](https://github.com/onevcat/Kingfisher/pull/2608) [#2605](https://github.com/onevcat/Kingfisher/pull/2605) [#2604](https://github.com/onevcat/Kingfisher/issues/2604) @suojae
+* Fix typos in doc comments. [#2602](https://github.com/onevcat/Kingfisher/pull/2602) @suojae
+
+---
+
+## [8.14.0 - Leaf Me Alone](https://github.com/onevcat/Kingfisher/releases/tag/8.14.0) (2026-10-17)
+
+#### Add
+* Add `setConfigurationBackgroundImage`, its cancellation method, and `KF.Builder.setConfigurationBackground(to:)` for buttons that use `UIButton.Configuration`. [#2587](https://github.com/onevcat/Kingfisher/pull/2587) [#2566](https://github.com/onevcat/Kingfisher/issues/2566) @onevcat @zhangyutao12
+* Show eligible memory-cached images in the first render pass of `KFImage` and `KFAnimatedImage` to reduce placeholder flashes and scroll jumps. This is enabled by default; use `loadMemoryCacheSynchronously(false)` to keep the previous behavior. [#2590](https://github.com/onevcat/Kingfisher/pull/2590) [#2589](https://github.com/onevcat/Kingfisher/issues/2589) [#2490](https://github.com/onevcat/Kingfisher/issues/2490) @onevcat @esthefanielanza @dream4java
+* Add an opt-in `memoryPolicy` to the built-in cache serializers to skip encoding when estimated memory needs exceed the available process allowance. The default remains unrestricted. The check is inactive on macOS and Simulator; on supported devices, skipped writes can reduce disk cache hits. This policy does not guarantee protection from out-of-memory termination. [#2597](https://github.com/onevcat/Kingfisher/pull/2597) [#2434](https://github.com/onevcat/Kingfisher/issues/2434) @onevcat @ethanwa @feather2222
+
+#### Fix
+* Fix a retain cycle that keeps finished download tasks, downloaded data, and options alive when using `asyncCacheTypeCheck` or `ImagePrefetcher`. [#2596](https://github.com/onevcat/Kingfisher/pull/2596) @oahhariri
+* Preserve the real pixel size of processed images on Retina Macs, fixing incorrect crops after resizing and chained image transformations. [#2595](https://github.com/onevcat/Kingfisher/pull/2595) [#2097](https://github.com/onevcat/Kingfisher/issues/2097) @gxlactuss @strangeliu
+* Clear `UIButton.Configuration.image` when removing the normal-state image, including when loading without a placeholder. Use `keepCurrentImageWhileLoading` to retain the previous image. [#2588](https://github.com/onevcat/Kingfisher/pull/2588) @onevcat
+* Restore inherited `AnimatedImageView` initializers on tvOS and remove obsolete weak links for SwiftUI and Combine in CocoaPods. tvOS subclasses that declare `init(frame:)` or `init(image:)` may need to add `override`. [#2592](https://github.com/onevcat/Kingfisher/pull/2592) @onevcat
+
+---
+
 ## [8.13.0 - Mirror Mirror](https://github.com/onevcat/Kingfisher/releases/tag/8.13.0) (2026-09-23)
 
 #### Add

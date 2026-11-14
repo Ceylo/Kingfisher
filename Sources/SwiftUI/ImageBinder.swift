@@ -69,6 +69,42 @@ extension KFImage {
         
         init() {}
 
+        #if !os(Android)
+        /// Takes the image from the memory cache, if it can be shown at once. Only the first call does something.
+        ///
+        /// Call it in the body of the view, before the body reads the binder. Then the first render pass shows the
+        /// image instead of the placeholder, and the layout does not change when the view appears.
+        ///
+        /// SwiftUI creates the view value again in each update of the parent, but keeps the binder of the first value.
+        /// Thus, the memory cache is not used in the initializer. Otherwise each update would apply the image modifier
+        /// again and extend the expiration of the cached image, for a binder that SwiftUI discards.
+        ///
+        /// Not on Android, where `imageHolder` already draws a memory hit in the frame that asks for it.
+        func loadFromMemoryCacheIfNeeded<HoldingView: KFImageHoldingView>(
+            context: Context<HoldingView>
+        ) where HoldingView: Sendable {
+            guard !memoryCacheChecked else { return }
+            memoryCacheChecked = true
+            guard context.loadMemoryCacheSynchronously,
+                  !loadingOrSucceeded,
+                  let source = context.source,
+                  // A transition forced for a cached image needs the normal flow to animate the image in.
+                  !context.shouldApplyFade(cacheType: .memory),
+                  let result = KingfisherManager.shared.retrieveImageInMemoryCacheSynchronously(
+                    with: source, options: context.options
+                  )
+            else {
+                return
+            }
+            // Set the storage directly. SwiftUI does not allow a change event while it updates the view, and the body
+            // reads the new values after this call. `usesFailureImage` keeps `false`, which is correct for a retrieved
+            // image.
+            _loadedImage = result.image
+            loaded = true
+            pendingMemoryCacheResult = result
+        }
+        #endif
+
         /// `objectWillChange.send()`, or nothing at all under Observation — where
         /// writing an observed property *is* the notification.
         private func notifyChange() {
@@ -80,12 +116,17 @@ extension KFImage {
         var downloadTask: DownloadTask?
         private var loading = false
 
+        /// Identifies the current loading. Each `start(context:)` changes it, so a result that arrives after the binder
+        /// was restarted (for example, the late cancellation of a loading whose async request modifier was pending)
+        /// cannot change the state of the later loading.
+        private var loadingGeneration = 0
+
         var loadingOrSucceeded: Bool {
             return loading || loadedImage != nil
         }
 
-        // Do not use @Published due to https://github.com/onevcat/Kingfisher/issues/1717. Revert to @Published once
-        // we can drop iOS 12.
+        // Not `@Published`: `markLoaded(sendChangeEvent:)` decides whether a change of this value sends a change
+        // event, and `loadFromMemoryCacheIfNeeded(context:)` sets it while SwiftUI updates the view.
         private(set) var loaded = false
 
         private(set) var animating = false
@@ -124,9 +165,27 @@ extension KFImage {
         let imageHolder = ImageHolder()
         #endif
 
+        #if os(Android)
         private(set) var loadedImage: KFCrossPlatformImage? = nil { willSet { notifyChange() } }
+        #else
+        private var _loadedImage: KFCrossPlatformImage? = nil
+        private(set) var loadedImage: KFCrossPlatformImage? {
+            get { _loadedImage }
+            set {
+                notifyChange()
+                _loadedImage = newValue
+            }
+        }
+        #endif
         var failureView: (() -> AnyView)? = nil { willSet { notifyChange() } }
         var progress: Progress = .kfNew
+
+        /// Whether `loadFromMemoryCacheIfNeeded(context:)` was called.
+        private var memoryCacheChecked = false
+
+        /// The result of the memory cache hit in `loadFromMemoryCacheIfNeeded(context:)`, which is not reported to
+        /// `onSuccess` yet.
+        private var pendingMemoryCacheResult: RetrieveImageResult?
 
         /// Whether the current `loadedImage` is the fallback supplied by the deprecated `onFailureImage`, instead of
         /// an image retrieved from the cache or the network.
@@ -136,8 +195,9 @@ extension KFImage {
         ///
         /// A cancelled request can still deliver its failure after a restarted load has begun, so the two values have
         /// to change as a pair. Otherwise the provenance outlives the image it described, and a retrieved image ends
-        /// up reported as a fallback. Going through here is the only way to set the image, so no assignment site can
-        /// leave the two out of step. It also covers the change event, since `loadedImage` sends it.
+        /// up reported as a fallback. Except for the memory cache hit in `loadFromMemoryCacheIfNeeded(context:)`, going
+        /// through here is the only way to set the image, so no assignment site can leave the two out of step. It also
+        /// covers the change event, since `loadedImage` sends it.
         ///
         /// On Android it also mirrors the image into ``imageHolder``. Deliberately not a `didSet`
         /// on the property: the class is `@Observable` there and the macro rewrites stored
@@ -148,6 +208,20 @@ extension KFImage {
             #if os(Android)
             imageHolder.setImage(image)
             #endif
+        }
+
+        /// Reports the result of the memory cache hit in `loadFromMemoryCacheIfNeeded(context:)` to `onSuccess`, if it
+        /// is not reported yet.
+        ///
+        /// The placeholder is not shown for this result, so its `onAppear` does not start a loading that reports it.
+        func reportPendingMemoryCacheResult<HoldingView: KFImageHoldingView>(
+            context: Context<HoldingView>
+        ) where HoldingView: Sendable {
+            guard let result = pendingMemoryCacheResult else { return }
+            pendingMemoryCacheResult = nil
+            CallbackQueueMain.async {
+                context.onSuccessDelegate.call(result)
+            }
         }
 
         func markLoading() {
@@ -177,7 +251,9 @@ extension KFImage {
             }
 
             loading = true
-            
+            loadingGeneration &+= 1
+            let generation = loadingGeneration
+
             progress = .kfNew
             downloadTask = KingfisherManager.shared
                 .retrieveImage(
@@ -190,13 +266,13 @@ extension KFImage {
                     },
                     progressiveImageSetter: { [weak self] image in
                         CallbackQueueMain.currentOrAsync { [weak self] in
-                            guard let self else { return }
+                            guard let self, self.loadingGeneration == generation else { return }
                             self.markLoaded(sendChangeEvent: true)
                             self.setLoadedImage(image)
                         }
                     },
                     completionHandler: { [weak self] result in
-                        guard let self else {
+                        @Sendable func forwardResultOnly() {
                             CallbackQueueMain.async {
                                 switch result {
                                 case .success(let value):
@@ -205,17 +281,25 @@ extension KFImage {
                                     context.onFailureDelegate.call(error)
                                 }
                             }
+                        }
+
+                        guard let self else {
+                            forwardResultOnly()
                             return
                         }
 
                         CallbackQueueMain.currentOrAsync {
+                            // A loading replaced by a restart still reports its result to the delegates, but the binder
+                            // state now belongs to the later loading.
+                            guard self.loadingGeneration == generation else {
+                                forwardResultOnly()
+                                return
+                            }
                             self.downloadTask = nil
                             self.loading = false
-                        }
-                        
-                        switch result {
-                        case .success(let value):
-                            CallbackQueueMain.currentOrAsync {
+
+                            switch result {
+                            case .success(let value):
                                 if context.swiftUITransition != nil,
                                    context.shouldApplyFade(cacheType: value.cacheType) {
                                     // Apply SwiftUI loadTransition with custom animation (higher priority than fade)
@@ -251,19 +335,17 @@ extension KFImage {
                                         context.onSuccessDelegate.call(value)
                                     }
                                 }
-                            }
-                        case .failure(let error):
-                            CallbackQueueMain.currentOrAsync {
+                            case .failure(let error):
                                 if let view = context.failureView {
                                     self.failureView = view
                                 } else if let image = context.options.onFailureImage {
                                     self.setLoadedImage(image, isFailureImage: true)
                                 }
                                 self.markLoaded(sendChangeEvent: false)
-                            }
-                            
-                            CallbackQueueMain.async {
-                                context.onFailureDelegate.call(error)
+
+                                CallbackQueueMain.async {
+                                    context.onFailureDelegate.call(error)
+                                }
                             }
                         }
                 })

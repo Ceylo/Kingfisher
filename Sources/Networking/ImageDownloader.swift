@@ -50,6 +50,13 @@ public struct ImageLoadingResult: Sendable {
     /// The network metrics collected during the download process.
     public let metrics: NetworkMetrics?
 
+    /// The HTTP response of the download, if the image was retrieved over HTTP.
+    ///
+    /// Kingfisher uses this to honor response policies such as `Cache-Control` when
+    /// ``KingfisherOptionsInfoItem/respectCacheControl`` is set. It is `nil` for images
+    /// provided by an ``ImageDataProvider`` or by a custom transport that does not report one.
+    public let response: HTTPURLResponse?
+
     /// Creates an `ImageDownloadResult` object.
     ///
     /// - Parameters:
@@ -57,11 +64,19 @@ public struct ImageLoadingResult: Sendable {
     ///   - url: The URL from which the image was downloaded.
     ///   - originalData: The binary data of the image.
     ///   - metrics: The network metrics collected during the download.
-    public init(image: KFCrossPlatformImage, url: URL? = nil, originalData: Data, metrics: NetworkMetrics? = nil) {
+    ///   - response: The HTTP response of the download, if available.
+    public init(
+        image: KFCrossPlatformImage,
+        url: URL? = nil,
+        originalData: Data,
+        metrics: NetworkMetrics? = nil,
+        response: HTTPURLResponse? = nil
+    ) {
         self.image = image
         self.url = url
         self.originalData = originalData
         self.metrics = metrics
+        self.response = response
     }
 }
 
@@ -108,6 +123,15 @@ public final class DownloadTask: @unchecked Sendable {
     }
 
     private var _linkedTask: DownloadTask? = nil
+    private var _isCancelled = false
+    private var _priority: Float? = nil
+
+    /// Whether ``cancel()`` has been called on this task handle or its linked task chain.
+    var isCancelled: Bool {
+        propertyQueue.sync {
+            _isCancelled || (_linkedTask?.isCancelled ?? false)
+        }
+    }
 
     private var _providerTask: Task<Void, Never>? = nil
 
@@ -144,7 +168,8 @@ public final class DownloadTask: @unchecked Sendable {
 
     /// Cancel this single download task if it is running.
     ///
-    /// This method will do nothing if this task is not running.
+    /// If this task has not been linked to an underlying download yet (for example, while an async cache check or
+    /// request modifier is in flight), the cancellation is recorded and replayed once the underlying task is linked.
     ///
     /// In Kingfisher, there is an optimization to prevent starting another download task if the target URL is currently
     /// being downloaded. However, even when internally no new session task is created, a ``DownloadTask`` will still
@@ -159,6 +184,13 @@ public final class DownloadTask: @unchecked Sendable {
     /// ``ImageDownloader/cancel(url:)``. If you need to cancel all downloading tasks of an ``ImageDownloader``, 
     /// use ``ImageDownloader/cancelAll()``.
     public func cancel() {
+        let (linkedTask, providerTask, sessionTask, cancelToken) = propertyQueue.sync {
+            () -> (DownloadTask?, Task<Void, Never>?, SessionDataTask?, SessionDataTask.CancelToken?) in
+            _isCancelled = true
+            return (_linkedTask, _providerTask, _sessionTask, _cancelToken)
+        }
+
+        linkedTask?.cancel()
         if let providerTask {
             providerTask.cancel()
             return
@@ -167,14 +199,25 @@ public final class DownloadTask: @unchecked Sendable {
         sessionTask.cancel(token: cancelToken)
     }
 
+    // Priority changes are forwarded while `propertyQueue` is held, so they cannot interleave with the replay in
+    // `linkToTask(_:)` and apply out of order. This is safe because the forwarding only takes the linked task's
+    // queue and the session task's lock, and it runs no callbacks.
     func setPriority(_ priority: Float) {
-        guard let sessionTask, let cancelToken else { return }
-        sessionTask.setPriority(priority, for: cancelToken)
+        propertyQueue.sync {
+            _priority = priority
+            _linkedTask?.setPriority(priority)
+            guard let sessionTask = _sessionTask, let cancelToken = _cancelToken else { return }
+            sessionTask.setPriority(priority, for: cancelToken)
+        }
     }
 
     func resetPriority() {
-        guard let sessionTask, let cancelToken else { return }
-        sessionTask.resetPriority(for: cancelToken)
+        propertyQueue.sync {
+            _priority = nil
+            _linkedTask?.resetPriority()
+            guard let sessionTask = _sessionTask, let cancelToken = _cancelToken else { return }
+            sessionTask.resetPriority(for: cancelToken)
+        }
     }
     
     public var isInitialized: Bool {
@@ -186,8 +229,17 @@ public final class DownloadTask: @unchecked Sendable {
     }
     
     func linkToTask(_ task: DownloadTask) {
-        propertyQueue.sync {
+        let shouldCancel = propertyQueue.sync {
             _linkedTask = task
+            if let priority = _priority {
+                task.setPriority(priority)
+            }
+            return _isCancelled
+        }
+        // Cancellation is replayed outside of `propertyQueue`: it can call completion handlers synchronously, and
+        // they may access this task again.
+        if shouldCancel {
+            task.cancel()
         }
     }
 }
@@ -504,19 +556,24 @@ open class ImageDownloader: @unchecked Sendable {
             return downloadTask
         }
 
+        // Capturing `context` keeps its options alive, and their request modifier can retain this task.
+        let url = context.url
+        let processingQueue = context.options.processingQueue
         sessionTask.onTaskDone.delegate(on: self) { [weak sessionTask] (self, done) in
             // Underlying downloading finishes.
             // result: Result<(Data, URLResponse?)>, callbacks: [TaskCallback]
             let (result, callbacks) = done
 
             // Before processing the downloaded data.
-            self.reportDidDownloadImageData(result: result, url: context.url)
+            self.reportDidDownloadImageData(result: result, url: url)
 
             switch result {
             // Download finished. Now process the data to an image.
             case .success(let (data, response)):
+                // The session task can be released before processing finishes, so read its metrics now.
+                let metrics = sessionTask?.metrics
                 let processor = ImageDataProcessor(
-                    data: data, callbacks: callbacks, processingQueue: context.options.processingQueue
+                    data: data, callbacks: callbacks, processingQueue: processingQueue
                 )
                 processor.onImageProcessed.delegate(on: self) { (self, done) in
                     // `onImageProcessed` will be called for `callbacks.count` times, with each
@@ -524,9 +581,17 @@ open class ImageDownloader: @unchecked Sendable {
                     // result: Result<Image>, callback: SessionDataTask.TaskCallback
                     let (result, callback) = done
 
-                    self.reportDidProcessImage(result: result, url: context.url, response: response)
+                    self.reportDidProcessImage(result: result, url: url, response: response)
 
-                    let imageResult = result.map { ImageLoadingResult(image: $0, url: context.url, originalData: data, metrics: sessionTask?.metrics) }
+                    let imageResult = result.map {
+                        ImageLoadingResult(
+                            image: $0,
+                            url: url,
+                            originalData: data,
+                            metrics: metrics,
+                            response: response as? HTTPURLResponse
+                        )
+                    }
                     let queue = callback.options.callbackQueue
                     queue.execute { callback.onCompleted?.call(imageResult) }
                 }

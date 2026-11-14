@@ -1,7 +1,7 @@
 Pod::Spec.new do |s|
 
   s.name         = "Kingfisher"
-  s.version      = "8.13.0"
+  s.version      = "8.16.0"
   s.summary      = "A lightweight and pure Swift implemented library for downloading and cacheing image from the web."
 
   s.description  = <<-DESC
@@ -41,5 +41,4 @@ Pod::Spec.new do |s|
 
   s.requires_arc = true
   s.frameworks = "CFNetwork", "Accelerate"
-  s.weak_frameworks = "SwiftUI", "Combine"
 end

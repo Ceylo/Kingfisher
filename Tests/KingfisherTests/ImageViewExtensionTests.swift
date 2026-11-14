@@ -401,6 +401,29 @@ class ImageViewExtensionTests: XCTestCase, @unchecked Sendable {
         XCTAssertNil(imageView.kf.indicator)
     }
     
+    @MainActor func testWrapperSettersDoNotRequireMutableWrapper() {
+        // The wrapper setters are `nonmutating`, so a `let` copy is enough to configure the view.
+        let kf = imageView.kf
+        kf.indicatorType = .activity
+        XCTAssertNotNil(imageView.kf.indicator)
+        XCTAssertTrue(imageView.kf.indicator is ActivityIndicator)
+
+        kf.indicatorType = .none
+        XCTAssertNil(imageView.kf.indicator)
+    }
+    
+    #if canImport(PhotosUI) && !os(watchOS)
+    @MainActor func testLivePhotoViewWrapperSettersDoNotRequireMutableWrapper() {
+        let view = PHLivePhotoView()
+        let kf = view.kf
+        kf.targetSize = CGSize(width: 10, height: 20)
+        kf.contentMode = .aspectFill
+
+        XCTAssertEqual(view.kf.targetSize, CGSize(width: 10, height: 20))
+        XCTAssertEqual(view.kf.contentMode, .aspectFill)
+    }
+    #endif
+    
     @MainActor func testCustomizeStructIndicatorExisting() {
         struct StructIndicator: Indicator {
             let view = KFCrossPlatformView()
@@ -1016,41 +1039,39 @@ class ImageViewExtensionTests: XCTestCase, @unchecked Sendable {
     }
 
     @MainActor func testImageSettingCanCancelAlternativeSource() {
-        let exp = expectation(description: #function)
-        let url = testURLs[0]
+        let completed = expectation(description: "Alternative source cancelled")
+        let started = expectation(description: "Alternative download started")
+        // A cancelled URLProtocol can start late. Do not let it match the next test's delayed stub.
+        let url = URL(string: "https://kingfisher.test/alternative-cancel/\(UUID().uuidString)")!
         let dataStub = delayedStub(url, data: testImageData)
+        defer { _ = dataStub.go() }
 
-        let brokenURL = testURLs[1]
+        let brokenURL = URL(string: "https://kingfisher.test/original-cancel/\(UUID().uuidString)")!
         stub(brokenURL, data: Data())
-
-        var finishCalled = false
-
-        delay(1.0) {
-            self.imageView.kf.cancelDownloadTask()
-        }
-        delay(1.2) {
-            _ = dataStub.go()
-            XCTAssertTrue(finishCalled)
-            exp.fulfill()
-        }
+        let modifier = DownloadStartObserver(onDownloadTaskStarted: { task in
+            if task?.sessionTask?.task.originalRequest?.url == url {
+                started.fulfill()
+            }
+        })
 
         imageView.kf.setImage(
             with: .network(brokenURL),
-            options: [.alternativeSources([.network(url)])]
+            options: [.alternativeSources([.network(url)]), .requestModifier(modifier)]
         ) { result in
-            finishCalled = true
-            XCTAssertNotNil(result.error)
-            guard case .requestError(reason: .taskCancelled(let task, _)) = result.error! else {
+            defer { completed.fulfill() }
+            guard case .requestError(reason: .taskCancelled(let task, _)) = result.error else {
                 XCTFail("The error should be a task cancelled.")
                 return
             }
             XCTAssertEqual(task.task.originalRequest?.url, url, "Should be the alternative url cancelled.")
         }
 
-        waitForExpectations(timeout: 3, handler: nil)
+        // A fixed delay can cancel the original request before the fallback starts on a busy runner.
+        wait(for: [started], timeout: 3)
+        imageView.kf.cancelDownloadTask()
+        wait(for: [completed], timeout: 3)
     }
 
-    @available(macOS 10.15, iOS 13.0, watchOS 6.0, tvOS 13.0, *)
     @MainActor func testLowDataModeSource() {
         let exp = expectation(description: #function)
 

@@ -57,6 +57,7 @@ class KingfisherOptionsInfoTests: XCTestCase {
         XCTAssertFalse(options.onlyLoadFirstFrame)
         XCTAssertFalse(options.cacheOriginalImage)
         XCTAssertEqual(options.diskStoreWriteOptions, [])
+        XCTAssertFalse(options.respectCacheControl)
     }
     
     func testSetOptionsShouldParseCorrectly() {
@@ -94,6 +95,7 @@ class KingfisherOptionsInfoTests: XCTestCase {
             .keepCurrentImageWhileLoading,
             .onlyLoadFirstFrame,
             .cacheOriginalImage,
+            .respectCacheControl,
             .diskStoreWriteOptions([.atomic]),
             .alternativeSources([alternativeSource]),
             .retryStrategy(DelayRetryStrategy(maxRetryCount: 10))
@@ -132,6 +134,7 @@ class KingfisherOptionsInfoTests: XCTestCase {
         XCTAssertTrue(options.keepCurrentImageWhileLoading)
         XCTAssertTrue(options.onlyLoadFirstFrame)
         XCTAssertTrue(options.cacheOriginalImage)
+        XCTAssertTrue(options.respectCacheControl)
         XCTAssertEqual(options.diskStoreWriteOptions, [Data.WritingOptions.atomic])
         XCTAssertEqual(options.alternativeSources?.count, 1)
         XCTAssertEqual(options.alternativeSources?.first?.url, alternativeSource.url)
@@ -150,7 +153,6 @@ class KingfisherOptionsInfoTests: XCTestCase {
     }
 
     #if canImport(SwiftUI) && canImport(Combine)
-    @available(iOS 14.0, macOS 11.0, tvOS 14.0, watchOS 7.0, *)
     @MainActor
     func testKFImageContextModifiersDoNotMutateOriginalImage() {
         let url = URL(string: "https://example.com/image.png")!
@@ -173,7 +175,6 @@ class KingfisherOptionsInfoTests: XCTestCase {
         XCTAssertTrue(withCancelOnDisappear.context.cancelOnDisappear)
     }
     
-    @available(iOS 14.0, macOS 11.0, tvOS 14.0, watchOS 7.0, *)
     @MainActor
     func testKFImageOptionModifiersDoNotMutateOriginalImage() {
         let url = URL(string: "https://example.com/image.png")!
@@ -198,8 +199,39 @@ class KingfisherOptionsInfoTests: XCTestCase {
         XCTAssertNil(withForceRefresh.context.options.memoryCacheExpiration)
         XCTAssertTrue(withForceRefresh.context.options.forceRefresh)
     }
+
+    @MainActor
+    func testRespectCacheControlOptionModifier() {
+        let url = URL(string: "https://example.com/image.png")!
+        XCTAssertFalse(KF.url(url).options.respectCacheControl)
+        XCTAssertTrue(KF.url(url).respectCacheControl().options.respectCacheControl)
+        XCTAssertFalse(KF.url(url).respectCacheControl(false).options.respectCacheControl)
+        XCTAssertTrue(KFImage(url).respectCacheControl().context.options.respectCacheControl)
+    }
+
+    @MainActor
+    func testAdditionalOptionModifiers() {
+        let url = URL(string: "https://example.com/image.png")!
+
+        // asyncCacheTypeCheck
+        XCTAssertFalse(KF.url(url).options.asyncCacheTypeCheck)
+        XCTAssertTrue(KF.url(url).asyncCacheTypeCheck().options.asyncCacheTypeCheck)
+        XCTAssertFalse(KF.url(url).asyncCacheTypeCheck(false).options.asyncCacheTypeCheck)
+        XCTAssertTrue(KFImage(url).asyncCacheTypeCheck().context.options.asyncCacheTypeCheck)
+
+        // onlyLoadFirstFrame
+        XCTAssertFalse(KF.url(url).options.onlyLoadFirstFrame)
+        XCTAssertTrue(KF.url(url).onlyLoadFirstFrame().options.onlyLoadFirstFrame)
+        XCTAssertFalse(KF.url(url).onlyLoadFirstFrame(false).options.onlyLoadFirstFrame)
+        XCTAssertTrue(KFImage(url).onlyLoadFirstFrame().context.options.onlyLoadFirstFrame)
+
+        // forcedCacheFileExtension
+        XCTAssertNil(KF.url(url).options.forcedExtension)
+        XCTAssertEqual(KF.url(url).forcedCacheFileExtension("png").options.forcedExtension, "png")
+        XCTAssertNil(KF.url(url).forcedCacheFileExtension(nil).options.forcedExtension)
+        XCTAssertEqual(KFImage(url).forcedCacheFileExtension("jpg").context.options.forcedExtension, "jpg")
+    }
     
-    @available(iOS 14.0, macOS 11.0, tvOS 14.0, watchOS 7.0, *)
     @MainActor
     func testKFImageCallbackModifiersDoNotShareDelegateState() {
         let url = URL(string: "https://example.com/image.png")!
@@ -220,7 +252,6 @@ class KingfisherOptionsInfoTests: XCTestCase {
         XCTAssertTrue(withFailure.context.onFailureDelegate.isSet)
     }
 
-    @available(iOS 14.0, macOS 11.0, tvOS 14.0, watchOS 7.0, *)
     @MainActor
     func testKFImageModifierChainPreservesEarlierSettings() {
         let url = URL(string: "https://example.com/image.png")!
@@ -240,7 +271,6 @@ class KingfisherOptionsInfoTests: XCTestCase {
         XCTAssertTrue(image.context.onSuccessDelegate.isSet)
     }
 
-    @available(iOS 14.0, macOS 11.0, tvOS 14.0, watchOS 7.0, *)
     @available(*, deprecated) // Silences the deprecation warning for `onFailureImage` under test.
     @MainActor
     func testKFImageOnFailureImageDoesNotMutateOriginalImage() {
