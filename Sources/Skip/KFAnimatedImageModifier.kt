@@ -11,6 +11,7 @@ package kingfisher
 import android.graphics.ImageDecoder
 import android.graphics.drawable.AnimatedImageDrawable
 import android.graphics.drawable.Drawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.ui.Modifier
@@ -20,6 +21,7 @@ import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.node.DrawModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.invalidateDraw
+import java.io.File
 import java.nio.ByteBuffer
 import kotlin.math.roundToInt
 import kotlinx.coroutines.Dispatchers
@@ -86,8 +88,7 @@ private class AnimatedImageNode(private var data: ByteArray) : Modifier.Node(), 
             // Not an `AnimatedImageDrawable` only for data Kingfisher could not walk: the
             // static frame stays.
             val decoded = withContext(Dispatchers.Default) {
-                runCatching { ImageDecoder.decodeDrawable(ImageDecoder.createSource(ByteBuffer.wrap(bytes))) }
-                    .getOrNull() as? AnimatedImageDrawable
+                runCatching { decodeDrawable(bytes) }.getOrNull() as? AnimatedImageDrawable
             } ?: return@launch
             decoded.callback = callback
             decoded.repeatCount = AnimatedImageDrawable.REPEAT_INFINITE
@@ -115,5 +116,20 @@ private class AnimatedImageNode(private var data: ByteArray) : Modifier.Node(), 
 
     companion object {
         private val mainHandler = Handler(Looper.getMainLooper())
+
+        /// Up to API 29, frames read from a byte-array source call into Java from hwui's
+        /// unattached decoding thread, and `get_env_or_die` aborts. A file is read natively.
+        private fun decodeDrawable(bytes: ByteArray): Drawable {
+            if (Build.VERSION.SDK_INT >= 30) {
+                return ImageDecoder.decodeDrawable(ImageDecoder.createSource(ByteBuffer.wrap(bytes)))
+            }
+            val file = File.createTempFile("kfanim", null)
+            try {
+                file.writeBytes(bytes)
+                return ImageDecoder.decodeDrawable(ImageDecoder.createSource(file))
+            } finally {
+                file.delete() // the decoder keeps its own descriptor
+            }
+        }
     }
 }
