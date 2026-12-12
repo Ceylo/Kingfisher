@@ -424,6 +424,116 @@ class ImageExtensionTests: XCTestCase {
     }
 
     #if os(macOS)
+    // Issue 2651. https://github.com/onevcat/Kingfisher/issues/2651
+    func testCostForCGImageBackedNSImageUsesBackingCGImagePixels() throws {
+        let width = 64
+        let height = 48
+        let context = try XCTUnwrap(CGContext(
+            data: nil,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let cgImage = try XCTUnwrap(context.makeImage())
+        let expectedCost = width * height * (cgImage.bitsPerPixel / 8)
+
+        let zeroSizeImage = NSImage(cgImage: cgImage, size: .zero)
+        XCTAssertEqual(zeroSizeImage.kf.cost, expectedCost)
+        XCTAssertEqual(zeroSizeImage.cacheCost, expectedCost)
+
+        let pixelSizeImage = NSImage(cgImage: cgImage, size: CGSize(width: width, height: height))
+        XCTAssertEqual(pixelSizeImage.kf.cost, expectedCost)
+        XCTAssertEqual(pixelSizeImage.cacheCost, expectedCost)
+
+        let scaledPointSizeImage = NSImage(cgImage: cgImage, size: CGSize(width: 10, height: 10))
+        XCTAssertEqual(scaledPointSizeImage.kf.cost, expectedCost)
+        XCTAssertEqual(scaledPointSizeImage.cacheCost, expectedCost)
+
+        let cache = ImageCache(name: "test-cgimage-cost-\(UUID().uuidString)")
+        defer { cache.clearMemoryCache() }
+        cache.store(zeroSizeImage, forKey: "cgimage-cost", toDisk: false)
+        XCTAssertEqual(cache.memoryStorage.totalCacheCost(), expectedCost)
+    }
+
+    // `cgImage` gives the representation that fits the image size on the screen. With a 1x, a 2x and a 4x
+    // representation, it is never the largest one, on a 1x or a 2x screen.
+    func testCostForMultiRepresentationImageUsesLargestBitmap() throws {
+        let image = NSImage(size: CGSize(width: 16, height: 16))
+        for pixels in [16, 32, 64] {
+            let rep = try XCTUnwrap(NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: pixels,
+                pixelsHigh: pixels,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: pixels * 4,
+                bitsPerPixel: 32
+            ))
+            rep.size = CGSize(width: 16, height: 16)
+            image.addRepresentation(rep)
+        }
+        let expectedCost = 64 * 64 * 4
+
+        XCTAssertEqual(image.kf.cost, expectedCost)
+        XCTAssertEqual(image.cacheCost, expectedCost)
+    }
+
+    func testCostForDecodedMultiPageTIFFUsesLargestPage() throws {
+        let data = NSMutableData()
+        let destination = try XCTUnwrap(CGImageDestinationCreateWithData(data, "public.tiff" as CFString, 3, nil))
+        for pixels in [16, 32, 256] {
+            let context = try XCTUnwrap(CGContext(
+                data: nil,
+                width: pixels,
+                height: pixels,
+                bitsPerComponent: 8,
+                bytesPerRow: 0,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            CGImageDestinationAddImage(destination, try XCTUnwrap(context.makeImage()), nil)
+        }
+        XCTAssertTrue(CGImageDestinationFinalize(destination))
+
+        let image = try XCTUnwrap(KingfisherWrapper.image(data: data as Data, options: ImageCreatingOptions()))
+        XCTAssertEqual(image.representations.count, 3)
+        let bytesPerPixel = try XCTUnwrap(image.kf.cgImage).bitsPerPixel / 8
+        XCTAssertEqual(image.kf.cost, 256 * 256 * bytesPerPixel)
+    }
+
+    // `NSImage(cgImage:size:)` reports its pixel size in screen backing pixels, and not in the pixels of `cgImage`.
+    func testSizeForCGImageBackedNSImageUsesBackingCGImagePixels() throws {
+        let cgImage = try XCTUnwrap(KFCrossPlatformImage.quadrants(blockSize: 16).kf.cgImage)
+        let pixelSize = CGSize(width: cgImage.width, height: cgImage.height)
+
+        XCTAssertEqual(NSImage(cgImage: cgImage, size: .zero).kf.size, pixelSize)
+        XCTAssertEqual(NSImage(cgImage: cgImage, size: pixelSize).kf.size, pixelSize)
+        XCTAssertEqual(NSImage(cgImage: cgImage, size: CGSize(width: 10, height: 10)).kf.size, pixelSize)
+    }
+
+    func testImageOperationsForCGImageBackedNSImageMatchBitmapImage() throws {
+        let bitmapImage = KFCrossPlatformImage.quadrants(blockSize: 16)
+        let cgImage = try XCTUnwrap(bitmapImage.kf.cgImage)
+        let cgImageBacked = NSImage(cgImage: cgImage, size: CGSize(width: 10, height: 10))
+
+        let operations: [(String, (KFCrossPlatformImage) -> KFCrossPlatformImage)] = [
+            ("crop", { $0.kf.crop(to: CGSize(width: 16, height: 16), anchorOn: CGPoint(x: 0.5, y: 0.5)) }),
+            ("blur", { $0.kf.blurred(withRadius: 2) }),
+            ("resize", { $0.kf.resize(to: CGSize(width: 16, height: 16)) }),
+        ]
+        for (name, operation) in operations {
+            let expected = try XCTUnwrap(operation(bitmapImage).pixelRows(), name)
+            let result = try XCTUnwrap(operation(cgImageBacked).pixelRows(), name)
+            XCTAssertEqual(result, expected, name)
+        }
+    }
+
     func testSVGImageSize() {
         let svgString = """
         <?xml version="1.0" encoding="UTF-8"?>
@@ -1165,9 +1275,8 @@ final class AnimatedImageViewLayoutTests: XCTestCase {
         XCTAssertEqual(imageView.animator?.frameSizing, .pending)
 
         layout(imageView, size: CGSize(width: 40, height: 40))
-        let sized = expectation(for: NSPredicate { _, _ in
-            MainActor.runUnsafely { imageView.animator?.frameSizing != .pending }
-        }, evaluatedWith: nil)
+        let sized = expectation(description: "The frame sizing is resolved")
+        poll(until: { MainActor.runUnsafely { imageView.animator?.frameSizing != .pending } }) { sized.fulfill() }
         wait(for: [sized], timeout: 3)
     }
     #endif

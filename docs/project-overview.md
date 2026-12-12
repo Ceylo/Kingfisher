@@ -12,7 +12,6 @@ The framework follows a modular architecture with clear separation of concerns, 
 
 ### Core Configuration
 - **Package.swift** - Swift Package Manager manifest defining library targets and platform requirements
-- **Kingfisher.podspec** - CocoaPods specification (version 8.3.2)
 - **Sources/General/Kingfisher.swift** - Core type definitions and protocol declarations
 - **Sources/General/KingfisherManager.swift** - Central coordinator managing download and cache operations
 
@@ -40,7 +39,7 @@ The framework follows a modular architecture with clear separation of concerns, 
 
 ### Build & Testing
 - **Fastlane**: `fastlane/Fastfile` - Primary build automation
-- **Test Suite**: `Tests/KingfisherTests/` - XCTest-based unit tests with Nocilla HTTP stubbing
+- **Test Suite**: `Tests/KingfisherTests/` - XCTest-based unit tests with a pure Swift `URLProtocol` HTTP stub
 - **Documentation**: `Sources/Documentation.docc/` - DocC integrated documentation
 
 ## Platform Support

@@ -438,8 +438,9 @@ class ImageCacheTests: XCTestCase {
     func testCleanDiskCacheNotification() {
         let exp = expectation(description: #function)
         let key = testKeys[0]
+        let clock = TestClock().install()
 
-        cache.diskStorage.config.expiration = .seconds(0.1)
+        cache.diskStorage.config.expiration = .seconds(1)
 
         let selfCache = self.cache
         cache.store(testImage, original: testImageData, forKey: key, toDisk: true) { _ in
@@ -463,9 +464,8 @@ class ImageCacheTests: XCTestCase {
                 exp.fulfill()
             }
 
-            delay(2) { // File writing in disk cache has an approximate (round) creating time. 1 second is not enough.
-                self.cache.cleanExpiredDiskCache()
-            }
+            clock.advance(by: 2)
+            self.cache.cleanExpiredDiskCache()
         }
         waitForExpectations(timeout: 5, handler: nil)
     }
@@ -695,35 +695,36 @@ class ImageCacheTests: XCTestCase {
     func testStoreToMemoryWithExpiration() {
         let exp = expectation(description: #function)
         let key = testKeys[0]
+        let clock = TestClock().install()
         cache.store(
             testImage,
             original: testImageData,
             forKey: key,
-            options: KingfisherParsedOptionsInfo([.memoryCacheExpiration(.seconds(0.5))]),
+            options: KingfisherParsedOptionsInfo([.memoryCacheExpiration(.seconds(1))]),
             toDisk: true)
         {
             _ in
             XCTAssertEqual(self.cache.imageCachedType(forKey: key), .memory)
-            delay(1) {
-                XCTAssertEqual(self.cache.imageCachedType(forKey: key), .disk)
-                exp.fulfill()
-            }
+            clock.advance(by: 2)
+            XCTAssertEqual(self.cache.imageCachedType(forKey: key), .disk)
+            exp.fulfill()
         }
         waitForExpectations(timeout: 5, handler: nil)
     }
     
     func testStoreToMemoryWithExpirationAsync() async throws {
         let key = testKeys[0]
+        let clock = TestClock().install()
         try await cache.store(
             testImage,
             original: testImageData,
             forKey: key,
-            options: KingfisherParsedOptionsInfo([.memoryCacheExpiration(.seconds(0.5))]),
+            options: KingfisherParsedOptionsInfo([.memoryCacheExpiration(.seconds(1))]),
             toDisk: true
         )
         XCTAssertEqual(self.cache.imageCachedType(forKey: key), .memory)
-        // After 1 sec, the cache only remains on disk.
-        try await Task.sleep(nanoseconds: NSEC_PER_SEC)
+        // After the memory expiration, the cache only remains on disk.
+        clock.advance(by: 2)
         XCTAssertEqual(self.cache.imageCachedType(forKey: key), .disk)
     }
     
@@ -988,6 +989,31 @@ class ImageCacheTests: XCTestCase {
         XCTAssertTrue(result.absoluteString.hasSuffix(".myExt"))
     }
 
+    func testStoreToDiskWithWriteOptions() async throws {
+        let key = "test-store-write-options-\(UUID().uuidString)"
+        let initialData = "initial-data".data(using: .utf8)!
+        let updatedData = "updated-data".data(using: .utf8)!
+
+        try await cache.storeToDisk(initialData, forKey: key)
+        XCTAssertEqual(try cache.diskStorage.value(forKey: key), initialData)
+
+        do {
+            try await cache.storeToDisk(
+                updatedData,
+                forKey: key,
+                writeOptions: .withoutOverwriting
+            )
+            XCTFail("Expected cannotCreateCacheFile error")
+        } catch let error as KingfisherError {
+            guard case .cacheError(reason: .cannotCreateCacheFile) = error else {
+                XCTFail("Unexpected error: \(error)")
+                return
+            }
+        }
+
+        XCTAssertEqual(try cache.diskStorage.value(forKey: key), initialData)
+    }
+
 #if !os(macOS) && !os(watchOS)
     func testKingfisherWrapperUIApplicationSharedReturnsNilInUnitTest() {
         // UIApplication.shared is not available in some Unit Tests contexts.
@@ -1047,7 +1073,7 @@ public final class LockIsolated<Value>: @unchecked Sendable {
   /// }
   /// ```
   ///
-  /// - Parameter operation: An operation to be performed on the the underlying value with a lock.
+  /// - Parameter operation: An operation to be performed on the underlying value with a lock.
   /// - Returns: The result of the operation.
   public func withValue<T: Sendable>(
     _ operation: @Sendable (inout Value) throws -> T

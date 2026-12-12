@@ -32,19 +32,9 @@ class ImageDownloaderTests: XCTestCase {
 
     var downloader: ImageDownloader!
 
-    override class func setUp() {
-        super.setUp()
-        LSNocilla.sharedInstance().start()
-    }
-    
-    override class func tearDown() {
-        LSNocilla.sharedInstance().stop()
-        super.tearDown()
-    }
-    
     override func setUp() {
         super.setUp()
-        downloader = ImageDownloader(name: "test")
+        downloader = ImageDownloader.stubbed(name: "test")
     }
     
     override func tearDown() {
@@ -302,7 +292,7 @@ class ImageDownloaderTests: XCTestCase {
         let downloadStarted = expectation(description: "\(#function) download started")
         let completed = expectation(description: "\(#function) completed")
         let url = testURLs[0]
-        let delayedResponse = delayedStub(url, data: testImageData)
+        let heldResponse = heldStub(url, data: testImageData)
 
         let modifier = GatedRequestModifier(
             onFirstRequestHeld: { requestHeld.fulfill() },
@@ -322,7 +312,7 @@ class ImageDownloaderTests: XCTestCase {
         task.resetPriority()
         XCTAssertEqual(task.sessionTask?.task.priority, URLSessionTask.defaultPriority)
 
-        _ = delayedResponse.go()
+        heldResponse.release()
         wait(for: [completed], timeout: 3)
     }
 
@@ -365,6 +355,36 @@ class ImageDownloaderTests: XCTestCase {
         }
         waitForExpectations(timeout: 3, handler: nil)
     }
+
+    func testDownloadWithAsyncAnyModifier() async throws {
+        let modifier = AsyncAnyModifier { request in
+            var r = request
+            r.addValue("Bearer test-token", forHTTPHeaderField: "Authorization")
+            return r
+        }
+
+        let url = testURLs[0]
+        stub(url, data: testImageData, requiredHeaders: ["Authorization": "Bearer test-token"])
+
+        let result = try await downloader.downloadImage(with: url, options: [.requestModifier(modifier)])
+        XCTAssertNotNil(result.image)
+    }
+
+    func testDownloadWithAsyncAnyModifierReturningNilInterruptsDownload() async {
+        let nilModifier = AsyncAnyModifier { _ in nil }
+        let someURL = URL(string: "https://example.com/async_nil_url")!
+        do {
+            _ = try await downloader.downloadImage(with: someURL, options: [.requestModifier(nilModifier)])
+            XCTFail("Should fail with emptyRequest error")
+        } catch let error as KingfisherError {
+            guard case .requestError(reason: .emptyRequest) = error else {
+                XCTFail("Unexpected error reason: \(error)")
+                return
+            }
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
     
     func testServerInvalidStatusCode() {
         let exp = expectation(description: #function)
@@ -390,7 +410,7 @@ class ImageDownloaderTests: XCTestCase {
         downloader.downloadImage(with: url) { result in
             XCTAssertNotNil(result.error)
             
-            LSNocilla.sharedInstance().clearStubs()
+            NetworkStubRegistry.reset()
 
             stub(url, data: testImageData)
             // Retry the download
@@ -435,7 +455,7 @@ class ImageDownloaderTests: XCTestCase {
     func testCancelDownloadTask() {
         let exp = expectation(description: #function)
         let url = testURLs[0]
-        let stub = delayedStub(url, data: testImageData, length: 123)
+        let stub = heldStub(url, data: testImageData, length: 123)
         
         let task = downloader.downloadImage(
             with: url,
@@ -444,20 +464,20 @@ class ImageDownloaderTests: XCTestCase {
             result in
             XCTAssertNotNil(result.error)
             XCTAssertTrue(result.error!.isTaskCancelled)
-            delay(0.1) { exp.fulfill() }
+            exp.fulfill()
         }
         
         XCTAssertTrue(task.isInitialized)
         task.cancel()
 
-        _ = stub.go()
+        stub.release()
         
         waitForExpectations(timeout: 3, handler: nil)
     }
     
     func testCancelDownloadTaskAsync() async throws {
         let url = testURLs[0]
-        let stub = delayedStub(url, data: testImageData, length: 123)
+        let stub = heldStub(url, data: testImageData, length: 123)
         
         let checker = CallingChecker()
         try await checker.checkCancelBehavior(stub: stub) {
@@ -468,7 +488,7 @@ class ImageDownloaderTests: XCTestCase {
     func testCancelOneDownloadTask() {
         let exp = expectation(description: #function)
         let url = testURLs[0]
-        let stub = delayedStub(url, data: testImageData)
+        let stub = heldStub(url, data: testImageData)
 
         let group = DispatchGroup()
 
@@ -485,21 +505,20 @@ class ImageDownloaderTests: XCTestCase {
         }
 
         task1.cancel()
-        delay(0.1) { _ = stub.go() }
-        group.notify(queue: .main) {
-            delay(0.1) { exp.fulfill() }
-        }
+        stub.release()
+        group.notify(queue: .main) { exp.fulfill() }
         waitForExpectations(timeout: 3, handler: nil)
+        XCTAssertEqual(stub.stoppedRequestCount, 0, "The shared request must go on for the remaining task.")
     }
     
     func testCancelAllDownloadTasks() {
         let exp = expectation(description: #function)
 
         let url1 = testURLs[0]
-        let stub1 = delayedStub(url1, data: testImageData)
+        let stub1 = heldStub(url1, data: testImageData)
 
         let url2 = testURLs[1]
-        let stub2 = delayedStub(url2, data: testImageData)
+        let stub2 = heldStub(url2, data: testImageData)
 
         let group = DispatchGroup()
 
@@ -513,25 +532,20 @@ class ImageDownloaderTests: XCTestCase {
             }
         }
 
-        delay(0.1) {
-            self.downloader.cancelAll()
-            _ = stub1.go()
-            _ = stub2.go()
-        }
-        group.notify(queue: .main) {
-            delay(0.1) { exp.fulfill() }
-        }
-        waitForExpectations(timeout: 3, handler: nil)
+        wait(for: [stub1.requestExpectation(), stub2.requestExpectation()], timeout: 3)
+        downloader.cancelAll()
+        group.notify(queue: .main) { exp.fulfill() }
+        wait(for: [exp, stub1.stoppedRequestExpectation(), stub2.stoppedRequestExpectation()], timeout: 3)
     }
     
     func testCancelDownloadTaskForURL() {
         let exp = expectation(description: #function)
         
         let url1 = testURLs[0]
-        let stub1 = delayedStub(url1, data: testImageData)
+        let stub1 = heldStub(url1, data: testImageData)
         
         let url2 = testURLs[1]
-        let stub2 = delayedStub(url2, data: testImageData)
+        let stub2 = heldStub(url2, data: testImageData)
         
         let group = DispatchGroup()
         
@@ -555,16 +569,14 @@ class ImageDownloaderTests: XCTestCase {
             group.leave()
         }
         
-        delay(0.1) {
-            self.downloader.cancel(url: url1)
-            _ = stub1.go()
-            _ = stub2.go()
-        }
-        
-        group.notify(queue: .main) {
-            delay(0.1) { exp.fulfill() }
-        }
+        wait(for: [stub1.requestExpectation(), stub2.requestExpectation()], timeout: 3)
+        downloader.cancel(url: url1)
+        wait(for: [stub1.stoppedRequestExpectation()], timeout: 3)
+        stub2.release()
+
+        group.notify(queue: .main) { exp.fulfill() }
         waitForExpectations(timeout: 3, handler: nil)
+        XCTAssertEqual(stub2.stoppedRequestCount, 0)
     }
     
     // Regression test for a data race in `SessionDataTask.forceCancel()`.
@@ -614,10 +626,12 @@ class ImageDownloaderTests: XCTestCase {
         let url = URL(string: "https://example.com/concurrent-access")!
         // `resume()` resumes the underlying URLSessionDataTask; stub the URL so no real request leaves.
         stub(url, data: Data())
+        let session = URLSession(configuration: .stubbed)
+        defer { session.invalidateAndCancel() }
         let options = KingfisherParsedOptionsInfo(nil)
 
         for _ in 0..<50 {
-            let task = SessionDataTask(task: URLSession.shared.dataTask(with: url))
+            let task = SessionDataTask(task: session.dataTask(with: url))
             let group = DispatchGroup()
 
             func hammer(_ body: @escaping () -> Void) {
@@ -650,7 +664,7 @@ class ImageDownloaderTests: XCTestCase {
         let exp = expectation(description: #function)
         
         let url = testURLs[0]
-        let stub = delayedStub(url, data: testImageData, length: 123)
+        let stub = heldStub(url, data: testImageData, length: 123)
 
         let group = DispatchGroup()
         
@@ -667,7 +681,7 @@ class ImageDownloaderTests: XCTestCase {
         
         XCTAssertTrue(downloadTask.isInitialized)
         downloadTask.cancel()
-        _ = stub.go()
+        stub.release()
         
         group.enter()
         downloader.downloadImage(with: url) {
@@ -679,12 +693,39 @@ class ImageDownloaderTests: XCTestCase {
             group.leave()
         }
         
-        group.notify(queue: .main) {
-            delay(0.1) { exp.fulfill() }
-        }
+        group.notify(queue: .main) { exp.fulfill() }
         waitForExpectations(timeout: 3, handler: nil)
     }
     
+    // https://github.com/onevcat/Kingfisher/issues/2662
+    func testAppendToTaskRemovedByCancellingFails() throws {
+        let url = testURLs[0]
+        _ = heldStub(url, data: testImageData)
+
+        let downloadTask = downloader.downloadImage(with: url) { _ in }
+        let sessionTask = try XCTUnwrap(downloader.sessionDelegate.task(for: url))
+        downloadTask.cancel()
+
+        let callback = SessionDataTask.TaskCallback(onCompleted: nil, options: KingfisherParsedOptionsInfo(nil))
+        XCTAssertNil(downloader.sessionDelegate.append(sessionTask, callback: callback))
+    }
+
+    // https://github.com/onevcat/Kingfisher/issues/2662
+    func testDownloadJoiningWhileLastCallbackIsCancelledCompletes() {
+        let urls = (0..<1000).map { URL(string: "https://example.com/join-while-cancelling-\($0).png")! }
+        let stubs = urls.map { heldStub($0, data: testImageData) }
+        let exp = expectation(description: #function)
+        exp.expectedFulfillmentCount = urls.count
+
+        DispatchQueue.concurrentPerform(iterations: urls.count) { index in
+            let first = downloader.downloadImage(with: urls[index]) { _ in }
+            DispatchQueue.global().async { first.cancel() }
+            downloader.downloadImage(with: urls[index]) { _ in exp.fulfill() }
+        }
+        stubs.forEach { $0.release() }
+        wait(for: [exp], timeout: 15)
+    }
+
     func testDownloadTaskNilWithNilURL() {
         let modifier = URLModifier(url: nil)
         let downloadTask = downloader.downloadImage(with: URL(string: "url")!, options: [.requestModifier(modifier)])
@@ -715,7 +756,7 @@ class ImageDownloaderTests: XCTestCase {
     func testDownloadWithDifferentProcessors() {
         let exp = expectation(description: #function)
         let url = testURLs[0]
-        let stub = delayedStub(url, data: testImageData)
+        let stub = heldStub(url, data: testImageData)
 
         let p1 = RoundCornerImageProcessor(cornerRadius: 40)
         let roundCornered = testImage.kf.image(withRoundRadius: 40, fit: testImage.kf.size)
@@ -740,12 +781,65 @@ class ImageDownloaderTests: XCTestCase {
         XCTAssertNotNil(task1)
         XCTAssertEqual(task1.sessionTask?.task, task2.sessionTask?.task)
 
-        _ = stub.go()
+        stub.release()
         
         group.notify(queue: .main, execute: exp.fulfill)
         waitForExpectations(timeout: 3, handler: nil)
     }
     
+    func testSharedDownloadRespectsMainProcessingQueue() {
+        let url = testURLs[0]
+        let stub = heldStub(url, data: testImageData)
+        let completed = expectation(description: #function)
+        completed.expectedFulfillmentCount = 2
+
+        downloader.downloadImage(with: url) { result in
+            XCTAssertNotNil(result.value)
+            completed.fulfill()
+        }
+
+        let processor = QueueCheckingProcessor {
+            XCTAssertTrue(Thread.isMainThread)
+        }
+        let options: KingfisherOptionsInfo = [.processor(processor), .processingQueue(.mainCurrentOrAsync)]
+        downloader.downloadImage(with: url, options: options) { result in
+            XCTAssertNotNil(result.value)
+            completed.fulfill()
+        }
+
+        stub.release()
+        waitForExpectations(timeout: 3)
+        XCTAssertEqual(stub.requestCount, 1)
+    }
+
+    func testSharedDownloadReusesProcessingOnlyOnTheSameQueue() {
+        let url = testURLs[0]
+        let stub = heldStub(url, data: testImageData)
+        let completed = expectation(description: #function)
+        completed.expectedFulfillmentCount = 3
+
+        let first = OperationQueue()
+        let second = OperationQueue()
+        let processedOn = LockIsolated<[OperationQueue?]>([])
+        let processor = QueueCheckingProcessor {
+            processedOn.withValue { $0.append(OperationQueue.current) }
+        }
+        for queue in [first, second, first] {
+            let options: KingfisherOptionsInfo = [.processor(processor), .processingQueue(.operationQueue(queue))]
+            downloader.downloadImage(with: url, options: options) { result in
+                XCTAssertNotNil(result.value)
+                completed.fulfill()
+            }
+        }
+
+        stub.release()
+        waitForExpectations(timeout: 3)
+        XCTAssertEqual(stub.requestCount, 1)
+        XCTAssertEqual(processedOn.value.count, 2)
+        XCTAssertTrue(processedOn.value.contains(first))
+        XCTAssertTrue(processedOn.value.contains(second))
+    }
+
     func testDownloadedDataCouldBeModified() {
         let exp = expectation(description: #function)
         
@@ -836,7 +930,7 @@ class ImageDownloaderTests: XCTestCase {
         exp.expectedFulfillmentCount = 2
 
         let url = testURLs[0]
-        let stub = delayedStub(url, data: testImageData)
+        let stub = heldStub(url, data: testImageData)
         let lowPriorityTask = downloader.downloadImage(
             with: url,
             options: [.downloadPriority(URLSessionTask.lowPriority)]
@@ -855,7 +949,7 @@ class ImageDownloaderTests: XCTestCase {
         XCTAssertTrue(lowPriorityTask.sessionTask === highPriorityTask.sessionTask)
         XCTAssertEqual(lowPriorityTask.sessionTask?.task.priority, URLSessionTask.highPriority)
 
-        _ = stub.go()
+        stub.release()
         waitForExpectations(timeout: 3, handler: nil)
     }
 
@@ -864,7 +958,7 @@ class ImageDownloaderTests: XCTestCase {
         exp.expectedFulfillmentCount = 2
 
         let url = testURLs[0]
-        let stub = delayedStub(url, data: testImageData)
+        let stub = heldStub(url, data: testImageData)
         let highPriorityTask = downloader.downloadImage(
             with: url,
             options: [.downloadPriority(URLSessionTask.highPriority)]
@@ -881,7 +975,7 @@ class ImageDownloaderTests: XCTestCase {
         XCTAssertTrue(highPriorityTask.sessionTask === lowPriorityTask.sessionTask)
         XCTAssertEqual(highPriorityTask.sessionTask?.task.priority, URLSessionTask.highPriority)
 
-        _ = stub.go()
+        stub.release()
         waitForExpectations(timeout: 3, handler: nil)
     }
 
@@ -890,7 +984,7 @@ class ImageDownloaderTests: XCTestCase {
         exp.expectedFulfillmentCount = 2
 
         let url = testURLs[0]
-        let stub = delayedStub(url, data: testImageData)
+        let stub = heldStub(url, data: testImageData)
         let lowPriorityTask = downloader.downloadImage(
             with: url,
             options: [.downloadPriority(URLSessionTask.lowPriority)]
@@ -912,7 +1006,7 @@ class ImageDownloaderTests: XCTestCase {
         highPriorityTask.setPriority(URLSessionTask.highPriority)
         XCTAssertEqual(lowPriorityTask.sessionTask?.task.priority, URLSessionTask.lowPriority)
 
-        _ = stub.go()
+        stub.release()
         waitForExpectations(timeout: 3, handler: nil)
     }
     
@@ -1271,5 +1365,15 @@ final class AsyncURLModifier: AsyncImageDownloadRequestModifier {
         // Simulate an async action
         try? await Task.sleep(nanoseconds: 1_000_000)
         return r
+    }
+}
+
+private struct QueueCheckingProcessor: ImageProcessor {
+    let identifier = "queue-check"
+    let onProcess: @Sendable () -> Void
+
+    func process(item: ImageProcessItem, options: KingfisherParsedOptionsInfo) -> KFCrossPlatformImage? {
+        onProcess()
+        return DefaultImageProcessor.default.process(item: item, options: options)
     }
 }

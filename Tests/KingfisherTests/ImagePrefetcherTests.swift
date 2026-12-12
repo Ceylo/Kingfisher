@@ -35,16 +35,6 @@ import XCTest
 
 class ImagePrefetcherTests: XCTestCase {
     
-    override class func setUp() {
-        super.setUp()
-        LSNocilla.sharedInstance().start()
-    }
-    
-    override class func tearDown() {
-        LSNocilla.sharedInstance().stop()
-        super.tearDown()
-    }
-    
     override func setUp() {
         super.setUp()
         cleanDefaultCache()
@@ -82,11 +72,11 @@ class ImagePrefetcherTests: XCTestCase {
     func testCancelPrefetching() {
         let completed = expectation(description: "Prefetch cancelled")
         let started = expectation(description: "Initial downloads started")
-        // Keep late URLProtocol requests from matching a later test's delayed stub.
+        // Keep late URLProtocol requests from matching a later test's held stub.
         let prefix = "https://kingfisher.test/prefetch-cancel/\(UUID().uuidString)"
         let urls = testURLs.indices.map { URL(string: "\(prefix)/\($0)")! }
-        let stubs = urls.map { delayedStub($0, data: testImageData) }
-        defer { stubs.forEach { _ = $0.go() } }
+        let stubs = urls.map { heldStub($0, data: testImageData) }
+        defer { stubs.forEach { $0.release() } }
 
         let maxConcurrentCount = 2
         started.expectedFulfillmentCount = maxConcurrentCount
@@ -528,8 +518,8 @@ class ImagePrefetcherTests: XCTestCase {
         let downloadStarted = expectation(description: "Download started")
         let completed = expectation(description: "Prefetch completed")
         let url = URL(string: "https://example.com/prefetch-session-task")!
-        let delayedResponse = delayedStub(url, data: testImageData)
-        let downloader = ImageDownloader(name: "test.prefetcher.\(UUID().uuidString)")
+        let heldResponse = heldStub(url, data: testImageData)
+        let downloader = ImageDownloader.stubbed(name: "test.prefetcher.\(UUID().uuidString)")
         let delegate = SessionTaskTrackingDelegate(started: downloadStarted)
         downloader.delegate = delegate
 
@@ -546,7 +536,7 @@ class ImagePrefetcherTests: XCTestCase {
 
         wait(for: [downloadStarted], timeout: 3)
         XCTAssertNotNil(delegate.sessionTask)
-        _ = delayedResponse.go()
+        heldResponse.release()
         wait(for: [completed], timeout: 3)
         XCTAssertTrue(delegate.waitUntilSessionTaskReleased(), "A finished prefetch should release its session task.")
         _ = prefetcher // keep the prefetcher, its manager and downloader alive for the duration of the test
@@ -614,6 +604,108 @@ class ImagePrefetcherTests: XCTestCase {
         )
         prefetcher.start()
         wait(for: [completed], timeout: 3)
+    }
+
+    func testAsyncPrefetchURLsSuccess() async throws {
+        let cache = ImageCache(name: UUID().uuidString)
+        defer { clearCaches([cache]) }
+        let url = testURLs[0]
+        stub(url, data: testImageData)
+
+        let result = try await ImagePrefetcher.prefetch(urls: [url], options: [.targetCache(cache)])
+        XCTAssertEqual(result.completed.count, 1)
+        XCTAssertEqual(result.skipped.count, 0)
+        XCTAssertEqual(result.failed.count, 0)
+        XCTAssertTrue(cache.isCached(forKey: url.cacheKey))
+    }
+
+    func testAsyncPrefetchResourcesSuccess() async throws {
+        let cache = ImageCache(name: UUID().uuidString)
+        defer { clearCaches([cache]) }
+        let url = testURLs[0]
+        stub(url, data: testImageData)
+
+        let result = try await ImagePrefetcher.prefetch(resources: [url as any Resource], options: [.targetCache(cache)])
+        XCTAssertEqual(result.completed.count, 1)
+        XCTAssertEqual(result.skipped.count, 0)
+        XCTAssertEqual(result.failed.count, 0)
+        XCTAssertTrue(cache.isCached(forKey: url.cacheKey))
+    }
+
+    func testAsyncPrefetchSourcesWithProvider() async throws {
+        let cache = ImageCache(name: UUID().uuidString)
+        defer { clearCaches([cache]) }
+        let url = testURLs[0]
+        stub(url, data: testImageData)
+        let provider = RawImageDataProvider(data: testImageData, cacheKey: UUID().uuidString)
+
+        let result = try await ImagePrefetcher.prefetch(
+            sources: [.network(url), .provider(provider)],
+            options: [.targetCache(cache)]
+        )
+        XCTAssertEqual(result.completed.count, 2)
+        XCTAssertEqual(result.skipped.count, 0)
+        XCTAssertEqual(result.failed.count, 0)
+        XCTAssertTrue(cache.isCached(forKey: url.cacheKey))
+        XCTAssertTrue(cache.isCached(forKey: provider.cacheKey))
+    }
+
+    func testAsyncPrefetchFailure() async throws {
+        let cache = ImageCache(name: UUID().uuidString)
+        defer { clearCaches([cache]) }
+        let url = testURLs[0]
+        stub(url, errorCode: 404)
+
+        let result = try await ImagePrefetcher.prefetch(urls: [url], options: [.targetCache(cache)])
+        XCTAssertEqual(result.completed.count, 0)
+        XCTAssertEqual(result.failed.count, 1)
+        XCTAssertEqual(result.skipped.count, 0)
+    }
+
+    func testAsyncPrefetchCancelledOnEntry() async {
+        let task = Task { () -> ImagePrefetchResult<any Resource> in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return try await ImagePrefetcher.prefetch(urls: [testURLs[0]])
+        }
+        do {
+            _ = try await task.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Success
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+    }
+
+    func testAsyncPrefetchCancelledInFlight() async {
+        let entered = expectation(description: "Modifier entered")
+        let modifier = PrefetchGatedRequestModifier(entered: entered)
+        stub(testURLs[0], data: testImageData)
+
+        let cache = ImageCache(name: "test-prefetch-cancel-\(UUID().uuidString)")
+        defer { clearCaches([cache]) }
+
+        let task = Task {
+            try await ImagePrefetcher.prefetch(
+                urls: [testURLs[0]],
+                options: [.requestModifier(modifier), .targetCache(cache)]
+            )
+        }
+        await fulfillment(of: [entered], timeout: 3)
+        task.cancel()
+        modifier.resume()
+
+        do {
+            _ = try await task.value
+            XCTFail("Expected CancellationError")
+        } catch is CancellationError {
+            // Success
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
+
+        // Verify that prefetcher.stop() actually stopped downloading and nothing was written to the cache
+        XCTAssertFalse(cache.isCached(forKey: testURLs[0].cacheKey))
     }
 }
 

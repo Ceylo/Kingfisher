@@ -315,9 +315,20 @@ public class KingfisherManager: @unchecked Sendable {
         let retryStrategy = options.retryStrategy
 
         #if !os(Android)
+        // A progressive update decoded from earlier data can still be in flight when the retrieving finishes. The gate
+        // closes before the completion handler is called, so such an update is dropped instead of replacing the final
+        // image. This keeps the final image as long as it is set on the queue that runs the progressive setter (the
+        // main queue). An update that has already passed the check can still finish after the gate closes.
+        let progressiveGate = ProgressiveImageSetterGate()
+        let completionHandler: (@Sendable (Result<RetrieveImageResult, KingfisherError>) -> Void)?
+            = options.progressiveJPEG == nil ? completionHandler : { @Sendable result in
+                progressiveGate.close()
+                completionHandler?(result)
+            }
+
         let progressiveJPEG = options.progressiveJPEG
         if let provider = ImageProgressiveProvider(options: options, refresh: { image in
-            guard let setter = progressiveImageSetter else {
+            guard progressiveGate.isOpen, let setter = progressiveImageSetter else {
                 return
             }
             guard let strategy = progressiveJPEG?.onImageUpdated(image) else {
@@ -416,12 +427,12 @@ public class KingfisherManager: @unchecked Sendable {
                     return
                 }
                 if let retryStrategy = retryStrategy {
-                    let context = retryContext?.increaseRetryCount() ?? RetryContext(source: source, error: error)
+                    let context = retryContext?.increaseRetryCount(with: error) ?? RetryContext(source: source, error: error)
                     retryStrategy.retry(context: context) { decision in
                         switch decision {
                         case .retry(let userInfo):
                             context.userInfo = userInfo
-                            startNewRetrieveTask(with: source, retryContext: context, downloadTaskUpdated: downloadTaskUpdated)
+                            startNewRetrieveTask(with: currentSource, retryContext: context, downloadTaskUpdated: downloadTaskUpdated)
                         case .stop:
                             failCurrentSource(currentSource, retryContext: context, with: error)
                         }
@@ -665,7 +676,7 @@ public class KingfisherManager: @unchecked Sendable {
                             ?? targetCache.memoryStorage.config.expiration
                         if !memoryExpiration.isExpired {
                             let lifetime = min(budget, memoryExpiration.timeInterval)
-                            storeOptions.memoryCacheExpiration = .date(Date().addingTimeInterval(lifetime))
+                            storeOptions.memoryCacheExpiration = .date(ExpirationClock.now.addingTimeInterval(lifetime))
                         }
                         // The disk expiration still slides on access; opt out with
                         // `.diskCacheAccessExtendingExpiration(.none)`. The target and the original cache
@@ -699,7 +710,7 @@ public class KingfisherManager: @unchecked Sendable {
                 // waits for it.
                 targetCache.removeImage(
                     forKey: source.cacheKey,
-                    processorIdentifier: options.processor.identifier,
+                    processorIdentifier: options.cacheProcessorIdentifier,
                     forcedExtension: options.forcedExtension,
                     callbackQueue: options.callbackQueue)
                 {
@@ -711,7 +722,7 @@ public class KingfisherManager: @unchecked Sendable {
                     }
                     originalCache.removeImage(
                         forKey: source.cacheKey,
-                        processorIdentifier: DefaultImageProcessor.default.identifier,
+                        processorIdentifier: options.cacheProcessorIdentifier(for: DefaultImageProcessor.default.identifier),
                         forcedExtension: options.forcedExtension,
                         callbackQueue: options.callbackQueue)
                     {
@@ -740,9 +751,10 @@ public class KingfisherManager: @unchecked Sendable {
                     originalCache.storeToDisk(
                         value.originalData,
                         forKey: source.cacheKey,
-                        processorIdentifier: DefaultImageProcessor.default.identifier,
+                        processorIdentifier: options.cacheProcessorIdentifier(for: DefaultImageProcessor.default.identifier),
                         forcedExtension: options.forcedExtension,
                         expiration: originalDiskExpiration,
+                        writeOptions: options.diskStoreWriteOptions,
                         callbackQueue: options.callbackQueue)
                     {
                         _ in
@@ -793,7 +805,12 @@ public class KingfisherManager: @unchecked Sendable {
             )
             taskCreatedReporter.report(task)
 
-            if task.isInitialized {
+            // An async request modifier prepares the request later, so the download task is linked to its session
+            // task only after this method returns. Return the task anyway, so that the caller can cancel the load.
+            // In other cases, a task that is not initialized now never starts (for example, the modifier returned
+            // `nil`).
+            let isPreparingRequest = options.requestModifier.map { !($0 is any ImageDownloadRequestModifier) } ?? false
+            if task.isInitialized || isPreparingRequest {
                 return .download(task)
             } else {
                 return nil
@@ -841,7 +858,7 @@ public class KingfisherManager: @unchecked Sendable {
         let key = source.cacheKey
         let targetImageCached = targetCache.imageCachedType(
             forKey: key,
-            processorIdentifier: options.processor.identifier,
+            processorIdentifier: options.cacheProcessorIdentifier,
             forcedExtension: options.forcedExtension
         )
 
@@ -868,7 +885,7 @@ public class KingfisherManager: @unchecked Sendable {
         // Check whether the unprocessed image existing or not.
         let originalImageCacheType = originalCache.imageCachedType(
             forKey: key,
-            processorIdentifier: DefaultImageProcessor.default.identifier,
+            processorIdentifier: options.cacheProcessorIdentifier(for: DefaultImageProcessor.default.identifier),
             forcedExtension: options.forcedExtension
         )
         let canAcceptDiskCache = !options.fromMemoryCacheOrRefresh
@@ -921,7 +938,7 @@ public class KingfisherManager: @unchecked Sendable {
 
         targetCache.imageCachedTypeAsync(
             forKey: key,
-            processorIdentifier: options.processor.identifier,
+            processorIdentifier: options.cacheProcessorIdentifier,
             forcedExtension: options.forcedExtension,
             callbackQueue: .untouch
         ) { [weak self] targetImageCached in
@@ -948,7 +965,7 @@ public class KingfisherManager: @unchecked Sendable {
 
             originalCache.imageCachedTypeAsync(
                 forKey: key,
-                processorIdentifier: DefaultImageProcessor.default.identifier,
+                processorIdentifier: options.cacheProcessorIdentifier(for: DefaultImageProcessor.default.identifier),
                 forcedExtension: options.forcedExtension,
                 callbackQueue: .untouch
             ) { [self] originalImageCacheType in
@@ -1621,7 +1638,7 @@ struct OriginalProcessingIdentity: Hashable {
     init(cache: ImageCache, key: String, options: KingfisherParsedOptionsInfo) {
         self.cache = ObjectIdentifier(cache)
         self.key = key
-        self.processorIdentifier = options.processor.identifier
+        self.processorIdentifier = options.cacheProcessorIdentifier
         self.scale = Double(options.scaleFactor).bitPattern
         self.forcedExtension = options.forcedExtension
         self.preloadAllAnimationData = options.preloadAllAnimationData
@@ -1825,6 +1842,23 @@ private final class DownloadTaskCreatedReporter: @unchecked Sendable {
         if shouldReport {
             block(task)
         }
+    }
+}
+
+private final class ProgressiveImageSetterGate: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _isOpen = true
+
+    var isOpen: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _isOpen
+    }
+
+    func close() {
+        lock.lock()
+        _isOpen = false
+        lock.unlock()
     }
 }
 

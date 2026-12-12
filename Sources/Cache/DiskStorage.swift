@@ -196,7 +196,7 @@ public enum DiskStorage {
                 }
             }
 
-            let now = Date()
+            let now = ExpirationClock.now
             let attributes: [FileAttributeKey : Any] = [
                 // The last access date.
                 .creationDate: now.fileAttributeDate,
@@ -238,7 +238,7 @@ public enum DiskStorage {
         ) throws -> T? {
             try value(
                 forKey: key,
-                referenceDate: Date(),
+                referenceDate: ExpirationClock.now,
                 actuallyLoad: true,
                 extendingExpiration: extendingExpiration,
                 forcedExtension: forcedExtension
@@ -314,7 +314,7 @@ public enum DiskStorage {
         /// value by checking the nullability of the
         /// ``DiskStorage/Backend/value(forKey:forcedExtension:extendingExpiration:)`` method.
         public func isCached(forKey key: String, forcedExtension: String? = nil) -> Bool {
-            return isCached(forKey: key, referenceDate: Date(), forcedExtension: forcedExtension)
+            return isCached(forKey: key, referenceDate: ExpirationClock.now, forcedExtension: forcedExtension)
         }
 
         /// Determines whether there is valid cached data under a given key and a reference date.
@@ -348,8 +348,11 @@ public enum DiskStorage {
         /// - Parameters:
         ///   - key: The cache key of the value.
         ///   - forcedExtension: The file extension, if exists.
-        /// - Throws: An error during the removal of the value.
+        /// - Throws: An error during the removal of the value, or if the storage is not ready.
         public func remove(forKey key: String, forcedExtension: String? = nil) throws {
+            guard storageReady else {
+                throw KingfisherError.cacheError(reason: .diskStorageIsNotReady(cacheURL: directoryURL))
+            }
             let fileURL = cacheFileURL(forKey: key, forcedExtension: forcedExtension)
             try removeFile(at: fileURL)
         }
@@ -359,12 +362,15 @@ public enum DiskStorage {
         }
 
         /// Removes all values in this storage.
-        /// - Throws: An error during the removal of the values.
+        /// - Throws: An error during the removal of the values, or if the storage is not ready.
         public func removeAll() throws {
             try removeAll(skipCreatingDirectory: false)
         }
 
         func removeAll(skipCreatingDirectory: Bool) throws {
+            guard storageReady else {
+                throw KingfisherError.cacheError(reason: .diskStorageIsNotReady(cacheURL: directoryURL))
+            }
             try config.fileManager.removeItem(at: directoryURL)
             if !skipCreatingDirectory {
                 try prepareDirectory()
@@ -410,6 +416,9 @@ public enum DiskStorage {
         }
 
         func allFileURLs(for propertyKeys: [URLResourceKey]) throws -> [URL] {
+            guard storageReady else {
+                throw KingfisherError.cacheError(reason: .diskStorageIsNotReady(cacheURL: directoryURL))
+            }
             let fileManager = config.fileManager
 
             guard let directoryEnumerator = fileManager.enumerator(
@@ -425,10 +434,10 @@ public enum DiskStorage {
         }
 
         /// Removes all expired values from this storage.
-        /// - Throws: A file manager error during the removal of the file.
+        /// - Throws: A file manager error during the removal of the file, or if the storage is not ready.
         /// - Returns: The URLs for the removed files.
         public func removeExpiredValues() throws -> [URL] {
-            return try removeExpiredValues(referenceDate: Date())
+            return try removeExpiredValues(referenceDate: ExpirationClock.now)
         }
 
         func removeExpiredValues(referenceDate: Date) throws -> [URL] {
@@ -457,7 +466,7 @@ public enum DiskStorage {
         }
 
         /// Removes all size-exceeded values from this storage.
-        /// - Throws: A file manager error during the removal of the file.
+        /// - Throws: A file manager error during the removal of the file, or if the storage is not ready.
         /// - Returns: The URLs for the removed files.
         ///
         /// This method checks ``DiskStorage/Config/sizeLimit`` and removes cached files in an LRU
@@ -497,6 +506,7 @@ public enum DiskStorage {
         }
 
         /// Gets the total file size of the cache folder in bytes.
+        /// - Throws: An error during enumerating the storage directory, or if the storage is not ready.
         public func totalSize() throws -> UInt {
             let propertyKeys: [URLResourceKey] = [.fileSizeKey]
             let urls = try allFileURLs(for: propertyKeys)
@@ -646,12 +656,12 @@ extension DiskStorage {
                 let originalExpiration: StorageExpiration =
                     .seconds(lastEstimatedExpiration.timeIntervalSince(lastAccessDate))
                 attributes = [
-                    .creationDate: Date().fileAttributeDate,
+                    .creationDate: ExpirationClock.now.fileAttributeDate,
                     .modificationDate: originalExpiration.estimatedExpirationSinceNow.fileAttributeDate
                 ]
             case .expirationTime(let expirationTime):
                 attributes = [
-                    .creationDate: Date().fileAttributeDate,
+                    .creationDate: ExpirationClock.now.fileAttributeDate,
                     .modificationDate: expirationTime.estimatedExpirationSinceNow.fileAttributeDate
                 ]
             }

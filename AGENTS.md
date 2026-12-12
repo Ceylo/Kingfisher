@@ -26,13 +26,13 @@ bundle exec fastlane test destination:"platform=iOS Simulator,name=iPhone 16"
 # Build for specific platform
 bundle exec fastlane build destination:"platform=iOS Simulator,name=iPhone 16"
 
-# Lint CocoaPods spec and Swift Package Manager
+# Lint the Swift package
 bundle exec fastlane lint
 ```
 
 ### Release Process
 ```bash
-# Full release workflow (tests, linting, versioning, GitHub release, CocoaPods push)
+# Full release workflow (tests, linting, versioning, GitHub release)
 bundle exec fastlane release version:X.X.X
 ```
 
@@ -81,7 +81,7 @@ Sources/
 ### Test Structure
 - **Location**: `Tests/KingfisherTests/`
 - **Framework**: XCTest with custom `KingfisherTestHelper`
-- **Network mocking**: Uses Nocilla dependency for HTTP stubbing
+- **Network mocking**: `StubURLProtocol` in `Tests/KingfisherTests/Utils/NetworkStub.swift` (pure Swift, no dependency). See `docs/testing.md` for how to write network and time-dependent tests without fixed delays
 - **Test assets**: `dancing-banana.gif`, `single-frame.gif`
 
 ### Running Tests

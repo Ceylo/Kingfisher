@@ -240,7 +240,7 @@ extension KingfisherWrapper where Base: KFCrossPlatformImage {
         }
         
         let rect = CGRect(origin: CGPoint(x: 0, y: 0), size: size)
-        return draw(to: size, inverting: false) { _ in
+        return draw(to: size, inverting: false, keepsOpacity: true) { _ in
             #if os(macOS)
             base.draw(in: rect, from: .zero, operation: .copy, fraction: 1.0)
             #else
@@ -313,6 +313,18 @@ extension KingfisherWrapper where Base: KFCrossPlatformImage {
         // let d = floor(s * 3*sqrt(2*pi)/4 + 0.5)
         // if d is odd, use three box-blurs of size 'd', centered on the output pixel.
         let s = max(radius, 2.0)
+
+        #if !os(watchOS)
+        // The box blur below works on 8-bit components. Blur an HDR image with Core Image, which keeps its range:
+        // the same Gaussian, with the edge pixels extended.
+        if drawsInHighDynamicRange {
+            let input = CIImage(cgImage: cgImage)
+            let output = input.clampedToExtent().applyingGaussianBlur(sigma: Double(s)).cropped(to: input.extent)
+            if let image = render(output, keepsOpacity: true) {
+                return image
+            }
+        }
+        #endif
         
         // We will do blur on a resized image (*0.5), so the blur radius could be half as well.
         // Fix the slow compiling time for Swift 3.
@@ -368,13 +380,15 @@ extension KingfisherWrapper where Base: KFCrossPlatformImage {
             // Next inBuffer should be the outButter of current iteration
             (inBuffer, outBuffer) = (outBuffer, inBuffer)
         }
+        // Each iteration swaps the buffers, so the last result is in `inputContext` after an even count.
+        let resultContext = iterations.isMultiple(of: 2) ? inputContext : outContext
         
         #if os(macOS)
-        let result = outContext.makeImage().flatMap {
+        let result = resultContext.makeImage().flatMap {
             fixedForRetinaPixel(cgImage: $0, to: size)
         }
         #else
-        let result = outContext.makeImage().flatMap {
+        let result = resultContext.makeImage().flatMap {
             KFCrossPlatformImage(cgImage: $0, scale: base.scale, orientation: base.imageOrientation)
         }
         #endif
@@ -393,7 +407,7 @@ extension KingfisherWrapper where Base: KFCrossPlatformImage {
         }
         
         let rect = CGRect(origin: .zero, size: size)
-        return draw(to: rect.size, inverting: false) { context in
+        return draw(to: rect.size, inverting: false, keepsOpacity: true) { context in
             
             #if os(macOS)
             base.draw(in: rect)
@@ -404,7 +418,6 @@ extension KingfisherWrapper where Base: KFCrossPlatformImage {
             
             let strokeRect =  rect.insetBy(dx: border.lineWidth / 2, dy: border.lineWidth / 2)
             context.setStrokeColor(border.color.cgColor)
-            context.setAlpha(border.color.rgba.a)
             
             let line = pathForRoundCorner(
                 rect: strokeRect,
@@ -439,10 +452,17 @@ extension KingfisherWrapper where Base: KFCrossPlatformImage {
         }
         
         let rect = CGRect(x: 0, y: 0, width: size.width, height: size.height)
-        return draw(to: rect.size, inverting: false) { context in
+        #if os(macOS)
+        // `sourceAtop` keeps the alpha of the image.
+        let keepsOpacity = true
+        #else
+        // The result has the alpha of the color.
+        let keepsOpacity = color.cgColor.alpha >= 1
+        #endif
+        return draw(to: rect.size, inverting: false, keepsOpacity: keepsOpacity) { context in
             #if os(macOS)
             base.draw(in: rect)
-            if fraction > 0 {
+            if fraction < 1 {
                 color.withAlphaComponent(1 - fraction).set()
                 rect.fill(using: .sourceAtop)
             }
@@ -471,7 +491,7 @@ extension KingfisherWrapper where Base: KFCrossPlatformImage {
 #if os(watchOS)
         return base
 #else
-        return apply(.tint(color))
+        return apply(.tint(color), keepsOpacity: true)
 #endif
     }
     
@@ -496,7 +516,7 @@ extension KingfisherWrapper where Base: KFCrossPlatformImage {
         }
 
         let rect = CGRect(origin: .zero, size: size)
-        return draw(to: rect.size, inverting: false) { context in
+        return draw(to: rect.size, inverting: false, keepsOpacity: true) { context in
             context.translateBy(x: horizontal ? rect.width : 0, y: vertical ? rect.height : 0)
             context.scaleBy(x: horizontal ? -1 : 1, y: vertical ? -1 : 1)
             base.draw(in: rect)
@@ -526,7 +546,7 @@ extension KingfisherWrapper where Base: KFCrossPlatformImage {
             saturation: saturation,
             inputEV: inputEV
         )
-        return apply(.colorControl(colorElement))
+        return apply(.colorControl(colorElement), keepsOpacity: true)
 #endif
     }
     
@@ -585,6 +605,11 @@ extension KingfisherWrapper where Base: KFCrossPlatformImage {
         guard let imageRef = cgImage else {
             assertionFailure("[Kingfisher] Decoding only works for CG-based image.")
             return base
+        }
+
+        // `preparingForDisplay()` returns the SDR version of an image decoded from a gain map.
+        if prefersHighDynamicRange, let image = highDynamicRangeDecoded(scale: scale) {
+            return image
         }
         
         #if !os(watchOS) && !os(macOS)
@@ -657,14 +682,28 @@ extension CGImage {
 }
 
 extension KingfisherWrapper where Base: KFCrossPlatformImage {
+    /// - Parameter keepsOpacity: Whether the drawing covers the whole size with the image or other opaque content,
+    ///   so that the result of an opaque image is opaque. It is used only to keep HDR content.
     func draw(
         to size: CGSize,
         inverting: Bool,
         scale: CGFloat? = nil,
         refImage: KFCrossPlatformImage? = nil,
+        keepsOpacity: Bool = false,
         draw: (CGContext) -> Bool // Whether use the refImage (`true`) or ignore image orientation (`false`)
     ) -> KFCrossPlatformImage
     {
+        if drawsInHighDynamicRange, let image = highDynamicRangeDraw(
+            to: size,
+            inverting: inverting,
+            scale: scale ?? self.scale,
+            refImage: refImage,
+            opaque: keepsOpacity && isOpaque,
+            draw: draw
+        ) {
+            return image
+        }
+
         #if os(macOS) || os(watchOS)
         let targetScale = scale ?? self.scale
         GraphicsContext.begin(size: size, scale: targetScale)

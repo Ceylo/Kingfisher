@@ -106,6 +106,7 @@ extension KingfisherManager {
             checkedOptions.onDataReceived?.forEach {
                 $0.onShouldApply = checker
             }
+            checkedOptions.sourceTaskIdentifierChecker = checker
         }
         
         // TODO. We ignore the retry of live photo and the progress now to suppress the complexity.
@@ -200,7 +201,8 @@ extension KingfisherManager {
                         forKey: resource.cacheKey,
                         processorIdentifier: options.processor.identifier,
                         forcedExtension: fileExtension,
-                        expiration: options.diskCacheExpiration
+                        expiration: options.diskCacheExpiration,
+                        writeOptions: options.diskStoreWriteOptions
                     )
                     return downloadedResource
                 }

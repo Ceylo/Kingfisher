@@ -558,7 +558,6 @@ open class ImageDownloader: @unchecked Sendable {
 
         // Capturing `context` keeps its options alive, and their request modifier can retain this task.
         let url = context.url
-        let processingQueue = context.options.processingQueue
         sessionTask.onTaskDone.delegate(on: self) { [weak sessionTask] (self, done) in
             // Underlying downloading finishes.
             // result: Result<(Data, URLResponse?)>, callbacks: [TaskCallback]
@@ -572,9 +571,7 @@ open class ImageDownloader: @unchecked Sendable {
             case .success(let (data, response)):
                 // The session task can be released before processing finishes, so read its metrics now.
                 let metrics = sessionTask?.metrics
-                let processor = ImageDataProcessor(
-                    data: data, callbacks: callbacks, processingQueue: processingQueue
-                )
+                let processor = ImageDataProcessor(data: data, callbacks: callbacks)
                 processor.onImageProcessed.delegate(on: self) { (self, done) in
                     // `onImageProcessed` will be called for `callbacks.count` times, with each
                     // `SessionDataTask.TaskCallback` as the input parameter.
@@ -633,12 +630,29 @@ open class ImageDownloader: @unchecked Sendable {
         options: KingfisherParsedOptionsInfo,
         completionHandler: (@Sendable (Result<ImageLoadingResult, KingfisherError>) -> Void)? = nil) -> DownloadTask
     {
+        // Wrap the public `onDataReceived` handlers per request. Requests can share one parsed options value (for
+        // example, one `KF.Builder` for many views), so the stale check must not be written to a shared object.
+        let parsedOptions: KingfisherParsedOptionsInfo
+        if !options.onDataReceivedHandlers.isEmpty {
+            var mutated = options
+            let checker = options.sourceTaskIdentifierChecker ?? { true }
+            let sideEffects = options.onDataReceivedHandlers.map { block in
+                CallbackDataReceivingSideEffect(onShouldApply: checker, block: block)
+            }
+            mutated.onDataReceived = (mutated.onDataReceived ?? []) + sideEffects
+            // The handlers are wrapped now. Clear them so that the options cannot wrap them a second time.
+            mutated.onDataReceivedHandlers = []
+            parsedOptions = mutated
+        } else {
+            parsedOptions = options
+        }
+
         let downloadTask = DownloadTask()
-        createDownloadContext(with: url, options: options) { result in
+        createDownloadContext(with: url, options: parsedOptions) { result in
             switch result {
             case .success(let context):
-                let taskCallback = self.createTaskCallback(completionHandler, options: options)
-                if let modifier = options.requestModifier {
+                let taskCallback = self.createTaskCallback(completionHandler, options: parsedOptions)
+                if let modifier = parsedOptions.requestModifier {
                     _ = self.startDownloadTask(context: context, callback: taskCallback, beforeTaskResume: { actualDownloadTask in
                         downloadTask.linkToTask(actualDownloadTask)
                         modifier.onDownloadTaskStarted?(downloadTask)
@@ -648,7 +662,7 @@ open class ImageDownloader: @unchecked Sendable {
                     downloadTask.linkToTask(actualDownloadTask)
                 }
             case .failure(let error):
-                options.callbackQueue.execute {
+                parsedOptions.callbackQueue.execute {
                     completionHandler?(.failure(error))
                 }
             }

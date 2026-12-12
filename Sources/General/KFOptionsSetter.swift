@@ -343,6 +343,21 @@ extension KFOptionSetter {
         return result
     }
 
+    /// Sets whether an image that has an HDR version, such as an image with a gain map, is decoded as HDR.
+    ///
+    /// - Parameter enabled: Whether to decode the image as HDR when it has an HDR version.
+    /// - Returns: A `Self` value with the changes applied.
+    ///
+    /// To show the HDR content, the view must allow it too, for example with `preferredImageDynamicRange` of an
+    /// image view, or the `allowedDynamicRange(_:)` modifier of SwiftUI.
+    ///
+    /// See ``KingfisherOptionsInfoItem/preferHighDynamicRange`` for details.
+    public func preferHighDynamicRange(_ enabled: Bool = true) -> Self {
+        let result = copyForMutation()
+        result.options.preferHighDynamicRange = enabled
+        return result
+    }
+
     /// Sets writing options for an original image on its initial write to disk storage.
     ///
     /// - Parameter writingOptions: Options that control the data writing operation to disk storage.
@@ -433,6 +448,19 @@ extension KFOptionSetter {
     public func alternativeSources(_ sources: [Source]?) -> Self {
         let result = copyForMutation()
         result.options.alternativeSources = sources
+        return result
+    }
+
+    /// Adds a closure that is called each time a chunk of image data is received from the network.
+    ///
+    /// - Parameter handler: A closure that receives the session data task and the new chunk of data.
+    /// - Returns: A `Self` value with the changes applied.
+    ///
+    /// Each call adds a handler; it does not replace the handlers that were added before. For the threading and the
+    /// cases in which the handler is not called, see ``KingfisherOptionsInfoItem/onDataReceived(_:)``.
+    public func onDataReceived(_ handler: @escaping @Sendable (SessionDataTask, Data) -> Void) -> Self {
+        let result = copyForMutation()
+        result.options.onDataReceivedHandlers.append(handler)
         return result
     }
 
@@ -558,6 +586,24 @@ extension KFOptionSetter {
             modifyBlock(&request)
             return request
         }
+        return result
+    }
+
+    /// Sets an async block to modify the image download request before it is sent.
+    ///
+    /// - Parameters:
+    ///   - onDownloadTaskStarted: A block that will be called when the download task starts. Default is `nil`.
+    ///   - modifyBlock: The async modifying block that will be called to change the request before it is sent.
+    /// - Returns: A `Self` value with the changes applied.
+    public func requestModifier(
+        onDownloadTaskStarted: (@Sendable (DownloadTask?) -> Void)? = nil,
+        _ modifyBlock: @escaping @Sendable (URLRequest) async -> URLRequest?
+    ) -> Self {
+        let result = copyForMutation()
+        result.options.requestModifier = AsyncAnyModifier(
+            onDownloadTaskStarted: onDownloadTaskStarted,
+            modify: modifyBlock
+        )
         return result
     }
 }
@@ -801,6 +847,61 @@ extension KFOptionSetter {
     public func resizing(referenceSize: CGSize, mode: ContentMode = .none) -> Self {
         appendProcessor(
             ResizingImageProcessor(referenceSize: referenceSize, mode: mode)
+        )
+    }
+
+    /// Appends a ``BorderImageProcessor`` to the current set of processors.
+    ///
+    /// - Note: This draws the border directly into the decoded image pixels and caches the bordered image.
+    ///   To add an overlay border on the view itself in SwiftUI, use SwiftUI's view modifier `border(_:width:)` instead.
+    ///
+    /// - Parameter border: The border to be added to the image.
+    /// - Returns: A `Self` value with the changes applied.
+    public func border(_ border: Border) -> Self {
+        appendProcessor(BorderImageProcessor(border: border))
+    }
+
+    /// Appends a ``BorderImageProcessor`` to the current set of processors with border parameters.
+    ///
+    /// - Note: This draws the border directly into the decoded image pixels and caches the bordered image.
+    ///   To add an overlay border on the view itself in SwiftUI, use SwiftUI's view modifier `border(_:width:)` instead.
+    ///
+    /// - Parameters:
+    ///   - color: The color of the border to create.
+    ///   - lineWidth: The line width of the border to create. Default is 4.
+    ///   - radius: The radius to be applied during processing. Default is `.point(0)`.
+    ///   - roundingCorners: The target corners which will be applied rounding. Default is `.all`.
+    /// - Returns: A `Self` value with the changes applied.
+    public func border(
+        color: KFCrossPlatformColor,
+        lineWidth: CGFloat = 4,
+        radius: Radius = .point(0),
+        roundingCorners: RectCorner = .all
+    ) -> Self {
+        border(Border(color: color, lineWidth: lineWidth, radius: radius, roundingCorners: roundingCorners))
+    }
+
+    /// Appends a ``ColorControlsProcessor`` to the current set of processors.
+    ///
+    /// - Parameters:
+    ///   - brightness: The brightness change applied to the image.
+    ///   - contrast: The contrast change applied to the image.
+    ///   - saturation: The saturation change applied to the image.
+    ///   - inputEV: The EV (F-stops brighter or darker) change applied to the image.
+    /// - Returns: A `Self` value with the changes applied.
+    public func colorControls(
+        brightness: CGFloat,
+        contrast: CGFloat,
+        saturation: CGFloat,
+        inputEV: CGFloat
+    ) -> Self {
+        appendProcessor(
+            ColorControlsProcessor(
+                brightness: brightness,
+                contrast: contrast,
+                saturation: saturation,
+                inputEV: inputEV
+            )
         )
     }
 

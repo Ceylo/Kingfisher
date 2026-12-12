@@ -309,6 +309,9 @@ public enum KingfisherOptionsInfoItem: Sendable {
     /// By default, Kingfisher uses an internal pre-defined serial queue to process images. Use this option to modify
     /// this behavior.
     ///
+    /// When requests share a download, each request keeps its processing queue for the downloaded image.
+    /// Kingfisher can reuse a processed result for requests using the same processor and queue.
+    ///
     /// For instance, you can specify ``CallbackQueue/mainCurrentOrAsync`` to process the image on the main queue,
     /// preventing potential flickering (but with the risk of blocking the UI, especially if the processor is
     /// time-consuming).
@@ -417,6 +420,63 @@ public enum KingfisherOptionsInfoItem: Sendable {
     /// - Note: This option only affects how a downloaded image is stored. It does not apply to images loaded from
     ///   an ``ImageDataProvider``, which have no HTTP response.
     case respectCacheControl
+
+    /// A closure called each time a chunk of image data is received from the network.
+    ///
+    /// Use this option to observe the raw data as it arrives, for example to log the transfer or measure throughput.
+    /// It does not change the download.
+    ///
+    /// - Note:
+    ///   - The closure is called on the `URLSession` delegate queue, not on the main queue. If you need to update UI,
+    ///     dispatch to the main queue.
+    ///   - Handlers add up. Unlike most options, a later `.onDataReceived` item does not replace an earlier one. All
+    ///     of them are called, including the ones in ``KingfisherManager/defaultOptions``. A handler in the default
+    ///     options cannot be removed for a single request.
+    ///   - Requests for the same URL share a single download. A request that joins a running download receives only
+    ///     the chunks that arrive after it joins. So this option cannot be used for work that needs all the bytes of
+    ///     the file, such as a checksum of the full image.
+    ///   - When a request becomes outdated (for example, a reused image view starts to load another URL), its handler
+    ///     is no longer called.
+    ///   - The handler is called only for data that ``ImageDownloader`` downloads. It is not called for an image from
+    ///     the cache, for a ``Source/provider(_:)`` source, or when a subclass of ``ImageDownloader`` overrides
+    ///     `downloadImage(with:options:completionHandler:)` and does not call `super`.
+    case onDataReceived(@Sendable (_ task: SessionDataTask, _ data: Data) -> Void)
+
+    /// When set, an image that has an HDR version is decoded as HDR.
+    ///
+    /// An image with a gain map, such as a photo from a recent iPhone or an Ultra HDR JPEG, has an SDR base image and
+    /// the information to restore its HDR version. By default, Kingfisher creates an image with `UIImage(data:)`,
+    /// which reads only the SDR base image. With this option, the gain map is applied, and the image is HDR.
+    ///
+    /// The option also keeps the HDR content in the other steps of loading an image:
+    ///
+    /// - ``DownsamplingImageProcessor`` creates an HDR thumbnail.
+    /// - The built-in processors that draw or filter the image, such as ``ResizingImageProcessor``,
+    ///   ``RoundCornerImageProcessor`` and ``BlurImageProcessor``, keep the HDR content.
+    /// - ``backgroundDecode`` keeps the image HDR.
+    /// - When the image comes from a JPEG or HEIC file with a gain map, ``DefaultCacheSerializer`` stores it with a
+    ///   gain map too (on iOS 18, tvOS 18 and visionOS 2 or later), so it is HDR again when it is loaded from the disk
+    ///   cache.
+    ///
+    /// The cache keys of an image loaded with this option are different from the ones of the same image loaded
+    /// without it, so an HDR image is never used for a request that does not ask for HDR, and the reverse.
+    ///
+    /// An HDR image needs more memory: usually 8 bytes per pixel instead of 4. An image without an HDR version, and
+    /// an HDR image without a gain map (in the PQ or HLG format), are decoded as before. An HDR image that cannot be
+    /// stored with a gain map is stored as a 16-bit PNG file, instead of an 8-bit JPEG file.
+    ///
+    /// To show the HDR content, the view must allow it too. A `UIImageView` or an `NSImageView` shows HDR content
+    /// within a limited range by default. Set its `preferredImageDynamicRange` to `.high` for the full range. For
+    /// ``KFImage``, use the `allowedDynamicRange(_:)` modifier of SwiftUI.
+    ///
+    /// The option is part of the cache keys. To check or remove the cache entry of an image loaded with it, use
+    /// ``KingfisherParsedOptionsInfo/cacheProcessorIdentifier`` as the processor identifier.
+    ///
+    /// - Note: Decoding an image with a gain map as HDR needs iOS 17, tvOS 17 or visionOS 1. A system that cannot
+    ///   apply gain maps, such as the simulators, decodes the image as usual. On macOS, `NSImage` decodes such an
+    ///   image as HDR already, and the option changes the thumbnails of ``DownsamplingImageProcessor``, background
+    ///   decoding and the cache keys. On watchOS, the option has no effect.
+    case preferHighDynamicRange
 }
 
 // MARK: - KingfisherParsedOptionsInfo
@@ -470,8 +530,10 @@ public struct KingfisherParsedOptionsInfo: Sendable {
     public var lowDataModeSource: Source? = nil
     public var forcedExtension: String? = nil
     public var respectCacheControl = false
+    public var preferHighDynamicRange = false
 
     var onDataReceived: [any DataReceivingSideEffect]? = nil
+    var onDataReceivedHandlers: [@Sendable (SessionDataTask, Data) -> Void] = []
     var sourceTaskIdentifierChecker: (@Sendable () -> Bool)? = nil
     var isSourceTaskStale: Bool { sourceTaskIdentifierChecker.map { !$0() } ?? false }
 
@@ -518,6 +580,9 @@ public struct KingfisherParsedOptionsInfo: Sendable {
             case .lowDataMode(let source): lowDataModeSource = source
             case .forcedCacheFileExtension(let ext): forcedExtension = ext
             case .respectCacheControl: respectCacheControl = true
+            case .preferHighDynamicRange: preferHighDynamicRange = true
+            case .onDataReceived(let value):
+                onDataReceivedHandlers.append(value)
             }
         }
 
@@ -529,17 +594,69 @@ public struct KingfisherParsedOptionsInfo: Sendable {
 
 extension KingfisherParsedOptionsInfo {
     var imageCreatingOptions: ImageCreatingOptions {
-        return ImageCreatingOptions(
+        var options = ImageCreatingOptions(
             scale: scaleFactor,
             duration: 0.0,
             preloadAll: preloadAllAnimationData,
             onlyFirstFrame: onlyLoadFirstFrame)
+        options.prefersHighDynamicRange = preferHighDynamicRange
+        return options
+    }
+
+    /// The processor identifier that Kingfisher uses in cache keys for these options.
+    ///
+    /// It is the identifier of ``processor``, marked when ``preferHighDynamicRange`` is set: an image decoded as HDR
+    /// is cached separately from the same image decoded without the option. Pass this value as the
+    /// `processorIdentifier` of the ``ImageCache`` methods to check or remove such an entry:
+    ///
+    /// ```swift
+    /// let options = KingfisherParsedOptionsInfo([.preferHighDynamicRange])
+    /// cache.removeImage(forKey: url.cacheKey, processorIdentifier: options.cacheProcessorIdentifier)
+    /// ```
+    ///
+    /// Without ``preferHighDynamicRange``, this is the same as `processor.identifier`.
+    public var cacheProcessorIdentifier: String {
+        cacheProcessorIdentifier(for: processor.identifier)
+    }
+
+    /// The identifier of a processor with the given identifier, as it is used in cache keys for these options.
+    func cacheProcessorIdentifier(for identifier: String) -> String {
+        guard preferHighDynamicRange else { return identifier }
+        let mark = "com.onevcat.Kingfisher.HighDynamicRange"
+        return identifier.isEmpty ? mark : "\(identifier)|\(mark)"
     }
 }
 
 protocol DataReceivingSideEffect: AnyObject, Sendable {
     var onShouldApply: () -> Bool { get set }
     func onDataReceived(_ session: URLSession, task: SessionDataTask, data: Data)
+}
+
+final class CallbackDataReceivingSideEffect: DataReceivingSideEffect, @unchecked Sendable {
+
+    private let propertyQueue = DispatchQueue(label: "com.onevcat.Kingfisher.CallbackDataReceivingSideEffectPropertyQueue")
+
+    private var _onShouldApply: () -> Bool
+
+    var onShouldApply: () -> Bool {
+        get { propertyQueue.sync { _onShouldApply } }
+        set { propertyQueue.sync { _onShouldApply = newValue } }
+    }
+
+    let block: @Sendable (SessionDataTask, Data) -> Void
+
+    init(
+        onShouldApply: @escaping @Sendable () -> Bool = { true },
+        block: @escaping @Sendable (SessionDataTask, Data) -> Void
+    ) {
+        self._onShouldApply = onShouldApply
+        self.block = block
+    }
+
+    func onDataReceived(_ session: URLSession, task: SessionDataTask, data: Data) {
+        guard onShouldApply() else { return }
+        block(task, data)
+    }
 }
 
 class ImageLoadingProgressSideEffect: DataReceivingSideEffect, @unchecked Sendable {
