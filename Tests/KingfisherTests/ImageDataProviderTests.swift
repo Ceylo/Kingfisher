@@ -24,6 +24,7 @@
 //  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 //  THE SOFTWARE.
 
+import AVFoundation
 import XCTest
 @testable import Kingfisher
 
@@ -134,6 +135,18 @@ class ImageDataProviderTests: XCTestCase {
         XCTAssertTrue(called.value)
     }
     
+    func testAVAssetProviderKeepsCacheKeyForComposition() {
+        let generator = AVAssetImageGenerator(asset: AVMutableComposition())
+        let provider = AVAssetImageDataProvider(assetImageGenerator: generator, time: .zero)
+        let source = Source.provider(provider)
+        XCTAssertEqual(source.cacheKey, provider.cacheKey)
+        XCTAssertEqual(source, source)
+
+        let other = AVAssetImageGenerator(asset: AVMutableComposition())
+        let otherProvider = AVAssetImageDataProvider(assetImageGenerator: other, time: .zero)
+        XCTAssertNotEqual(provider.cacheKey, otherProvider.cacheKey)
+    }
+
     func testAVAssetImageDataProviderCacheKeyVariesForRemote() {
         let remoteURL1 = URL(string: "https://example.com/1/hello.mp4")!
         let remoteURL2 = URL(string: "https://example.com/2/hello.mp4")!
@@ -201,6 +214,29 @@ class ImageDataProviderTests: XCTestCase {
         XCTAssertEqual(source.cacheKey, "hello")
     }
     
+    func testThumbnailCacheKeyTracksChangesToThumbnailOptions() {
+        let url = URL(string: "https://example.com/image.png")!
+        var provider = ThumbnailImageDataProvider(url: url, maxPixelSize: 64)
+        let originalKey = provider.cacheKey
+        provider.maxPixelSize = 128
+        XCTAssertNotEqual(provider.cacheKey, originalKey)
+        XCTAssertEqual(provider.cacheKey, ThumbnailImageDataProvider(url: url, maxPixelSize: 128).cacheKey)
+
+        let resizedKey = provider.cacheKey
+        provider.alwaysCreateThumbnail = false
+        XCTAssertNotEqual(provider.cacheKey, resizedKey)
+    }
+
+    func testThumbnailCacheKeyRespectsOverrides() {
+        let url = URL(string: "https://example.com/image.png")!
+        var provider = ThumbnailImageDataProvider(url: url, maxPixelSize: 64, cacheKey: "custom")
+        provider.maxPixelSize = 128
+        XCTAssertEqual(provider.cacheKey, "custom")
+        provider.cacheKey = "replacement"
+        provider.alwaysCreateThumbnail = false
+        XCTAssertEqual(provider.cacheKey, "replacement")
+    }
+
     func testBase64ImageDataProvider() {
         let base64String = testImageData.base64EncodedString()
         let provider = Base64ImageDataProvider(base64String: base64String, cacheKey: "123")
