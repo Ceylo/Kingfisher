@@ -148,7 +148,7 @@ class UIButtonExtensionTests: XCTestCase, @unchecked Sendable {
 
     @MainActor func testCancelImageTask() {
         let exp = expectation(description: #function)
-        let url = testURLs[0]
+        let url = URL(string: "https://example.com/cancel-\(UUID()).png")!
         let stub = heldStub(url, data: testImageData)
 
         KF.url(url)
@@ -164,9 +164,74 @@ class UIButtonExtensionTests: XCTestCase, @unchecked Sendable {
         waitForExpectations(timeout: 3, handler: nil)
     }
     
+    @MainActor func testRetryForAnotherStateDoesNotReplaceCurrentImageTask() {
+        // A cancelled request from an earlier test can still reach URLProtocol.
+        let normal = URL(string: "https://example.com/normal-\(UUID()).png")!
+        let selected = URL(string: "https://example.com/selected-\(UUID()).png")!
+        stub(normal, errorCode: 404)
+        let pending = LockIsolated<(@Sendable (RetryDecision) -> Void)?>(nil)
+        let ready = expectation(description: "Retry decision pending")
+        let retry = RecordingRetryStrategy { _, callback in
+            pending.setValue(callback)
+            ready.fulfill()
+        }
+        let finished = expectation(description: "Normal image loaded after retry")
+        button.kf.setImage(with: normal, for: .normal, options: [.retryStrategy(retry)], completionHandler: { result in
+            XCTAssertNotNil(result.value)
+            finished.fulfill()
+        })
+        wait(for: [ready], timeout: 3)
+        guard let retryRequest = pending.value else { return }
+
+        let retried = heldStub(normal, data: testImageData)
+        let current = heldStub(selected, data: testImageData)
+        defer { current.release() }
+        let cancelled = expectation(description: "Selected image cancelled")
+        button.kf.setImage(with: selected, for: .selected, completionHandler: { result in
+            XCTAssertTrue(result.error?.isTaskCancelled == true, "Expected cancellation, got \(result)")
+            cancelled.fulfill()
+        })
+        wait(for: [current.requestExpectation()], timeout: 3)
+        retryRequest(.retry(userInfo: nil))
+        wait(for: [retried.requestExpectation()], timeout: 3)
+        // A task update queued on the main actor can arrive after the request starts.
+        let settled = expectation(description: "Retry update delivered")
+        DispatchQueue.main.async { settled.fulfill() }
+        wait(for: [settled], timeout: 3)
+
+        button.kf.cancelImageDownloadTask()
+        wait(for: [cancelled, current.stoppedRequestExpectation()], timeout: 3)
+        XCTAssertEqual(retried.stoppedRequestCount, 0)
+        retried.release()
+        wait(for: [finished], timeout: 3)
+    }
+
+    @MainActor func testCompletionForAnotherStateDoesNotClearCurrentBackgroundTask() {
+        let normal = heldStub(testURLs[0], data: testImageData)
+        let selected = heldStub(testURLs[1], data: testImageData)
+        defer { selected.release() }
+        let finished = expectation(description: "Normal background finished")
+        button.kf.setBackgroundImage(with: testURLs[0], for: .normal, completionHandler: { _ in
+            finished.fulfill()
+        })
+        wait(for: [normal.requestExpectation()], timeout: 3)
+
+        let cancelled = expectation(description: "Selected background cancelled")
+        button.kf.setBackgroundImage(with: testURLs[1], for: .selected, completionHandler: { result in
+            XCTAssertTrue(result.error?.isTaskCancelled == true, "Expected cancellation, got \(result)")
+            cancelled.fulfill()
+        })
+        wait(for: [selected.requestExpectation()], timeout: 3)
+        normal.release()
+        wait(for: [finished], timeout: 3)
+
+        button.kf.cancelBackgroundImageDownloadTask()
+        wait(for: [cancelled, selected.stoppedRequestExpectation()], timeout: 3)
+    }
+
     @MainActor func testCancelBackgroundImageTask() {
         let exp = expectation(description: #function)
-        let url = testURLs[0]
+        let url = URL(string: "https://example.com/cancel-\(UUID()).png")!
         let stub = heldStub(url, data: testImageData)
 
         KF.url(url)

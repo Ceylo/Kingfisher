@@ -115,6 +115,7 @@ extension KFImage {
 
         var downloadTask: DownloadTask?
         private var loading = false
+        private var isPriorityReduced = false
 
         /// Identifies the current loading. Each `start(context:)` changes it, so a result that arrives after the binder
         /// was restarted (for example, the late cancellation of a loading whose async request modifier was pending)
@@ -251,11 +252,13 @@ extension KFImage {
             }
 
             loading = true
+            isPriorityReduced = false
             loadingGeneration &+= 1
             let generation = loadingGeneration
 
             progress = .kfNew
-            downloadTask = KingfisherManager.shared
+            downloadTask = nil
+            let task = KingfisherManager.shared
                 .retrieveImage(
                     with: source,
                     options: context.options,
@@ -263,6 +266,19 @@ extension KFImage {
                         guard let self else { return }
                         self.updateProgress(downloaded: size, total: total)
                         context.onProgressDelegate.call((size, total))
+                    },
+                    downloadTaskUpdated: { [weak self] task in
+                        // A retry or an alternative source starts a new task. Keep it, so that `cancel()` and the
+                        // priority changes reach the download that is running.
+                        CallbackQueueMain.currentOrAsync { [weak self] in
+                            guard let self, self.loadingGeneration == generation else { return }
+                            self.downloadTask = task
+                            #if !os(Android)
+                            if self.isPriorityReduced {
+                                task?.setPriority(URLSessionTask.lowPriority)
+                            }
+                            #endif
+                        }
                     },
                     progressiveImageSetter: { [weak self] image in
                         CallbackQueueMain.currentOrAsync { [weak self] in
@@ -349,6 +365,11 @@ extension KFImage {
                             }
                         }
                 })
+            // A source that fails at once can start an alternative source before `retrieveImage` returns. Its task is
+            // already reported through `downloadTaskUpdated`, so the returned value must not replace it.
+            if loadingGeneration == generation, loading, downloadTask == nil {
+                downloadTask = task
+            }
         }
         
         private func updateProgress(downloaded: Int64, total: Int64) {
@@ -379,8 +400,9 @@ extension KFImage {
         /// `URLSessionTask` to reprioritise; its own two-FIFO gate does the pacing.
         func restorePriorityOnAppear() {
             #if !os(Android)
-            guard let downloadTask = downloadTask, loading == true else { return }
-            downloadTask.resetPriority()
+            guard loading else { return }
+            isPriorityReduced = false
+            downloadTask?.resetPriority()
             #endif
         }
         
@@ -388,8 +410,9 @@ extension KFImage {
         /// ``restorePriorityOnAppear()`` for why this does nothing on Android.
         func reducePriorityOnDisappear() {
             #if !os(Android)
-            guard let downloadTask = downloadTask, loading == true else { return }
-            downloadTask.setPriority(URLSessionTask.lowPriority)
+            guard loading else { return }
+            isPriorityReduced = true
+            downloadTask?.setPriority(URLSessionTask.lowPriority)
             #endif
         }
     }

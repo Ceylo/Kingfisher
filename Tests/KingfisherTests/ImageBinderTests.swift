@@ -31,35 +31,15 @@ import UIKit
 import XCTest
 @testable import Kingfisher
 
-private enum DelayedImageDataProviderError: Error, Sendable {
+private enum ImageDataProviderTestError: Error, Sendable {
     case expected
 }
 
-private final class DelayedImageDataProvider: ImageDataProvider, @unchecked Sendable {
-    let cacheKey = "com.onevcat.KingfisherTests.ImageBinder.\(UUID().uuidString)"
-    private let result: Result<Data, DelayedImageDataProviderError>
-    private let onResultProvided: @Sendable () -> Void
-
-    init(
-        result: Result<Data, DelayedImageDataProviderError>,
-        onResultProvided: @escaping @Sendable () -> Void
-    ) {
-        self.result = result
-        self.onResultProvided = onResultProvided
-    }
+private struct FailingImageDataProvider: ImageDataProvider {
+    let cacheKey = "com.onevcat.KingfisherTests.ImageBinder.failing.\(UUID().uuidString)"
 
     func data(handler: @escaping @Sendable (Result<Data, any Error>) -> Void) {
-        let result = result
-        let onResultProvided = onResultProvided
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-            onResultProvided()
-            switch result {
-            case .success(let data):
-                handler(.success(data))
-            case .failure(let error):
-                handler(.failure(error))
-            }
-        }
+        handler(.failure(ImageDataProviderTestError.expected))
     }
 }
 
@@ -138,11 +118,7 @@ class ImageBinderTests: XCTestCase {
 
     @MainActor
     func testBinderNotRetainedByInFlightDataProvider() async {
-        let dataProvided = expectation(description: "Data provider finishes")
-        let provider = DelayedImageDataProvider(
-            result: .success(testImagePNGData),
-            onResultProvided: { dataProvided.fulfill() }
-        )
+        let provider = HeldImageDataProvider()
         let context = KFImage.Context<Image>(source: .provider(provider))
 
         weak var weakBinder: KFImage.ImageBinder?
@@ -154,16 +130,14 @@ class ImageBinderTests: XCTestCase {
 
         XCTAssertNil(weakBinder, "A binder should be released while its image retrieval is still in flight.")
 
-        await fulfillment(of: [dataProvided], timeout: 1)
+        await fulfillment(of: [provider.started], timeout: 3)
+        provider.finish(.success(testImagePNGData))
     }
 
     @MainActor
     func testReleasedBinderForwardsSuccess() async {
         let resultReceived = expectation(description: "Success is forwarded")
-        let provider = DelayedImageDataProvider(
-            result: .success(testImagePNGData),
-            onResultProvided: {}
-        )
+        let provider = HeldImageDataProvider()
         let context = KFImage.Context<Image>(source: .provider(provider))
         context.onSuccessDelegate.delegate(on: self) { _, result in
             XCTAssertNotNil(result.image)
@@ -179,16 +153,15 @@ class ImageBinderTests: XCTestCase {
 
         XCTAssertNil(weakBinder, "A binder should be released while its image retrieval is still in flight.")
 
-        await fulfillment(of: [resultReceived], timeout: 1)
+        await fulfillment(of: [provider.started], timeout: 3)
+        provider.finish(.success(testImagePNGData))
+        await fulfillment(of: [resultReceived], timeout: 3)
     }
 
     @MainActor
     func testReleasedBinderForwardsFailure() async {
         let resultReceived = expectation(description: "Failure is forwarded")
-        let provider = DelayedImageDataProvider(
-            result: .failure(.expected),
-            onResultProvided: {}
-        )
+        let provider = HeldImageDataProvider()
         let context = KFImage.Context<Image>(source: .provider(provider))
         context.onFailureDelegate.delegate(on: self) { _, _ in
             resultReceived.fulfill()
@@ -203,7 +176,254 @@ class ImageBinderTests: XCTestCase {
 
         XCTAssertNil(weakBinder, "A binder should be released while its image retrieval is still in flight.")
 
-        await fulfillment(of: [resultReceived], timeout: 1)
+        await fulfillment(of: [provider.started], timeout: 3)
+        provider.finish(.failure(ImageDataProviderTestError.expected))
+        await fulfillment(of: [resultReceived], timeout: 3)
+    }
+
+    // Install the next response after the first request has reached its stub, before the retry can start.
+    private func releaseFailureAndWaitForRetry(_ initial: NetworkStub) async -> NetworkStub {
+        let retried = heldStub(initial.url, data: testImagePNGData)
+        initial.release()
+        await retried.waitForRequest()
+        return retried
+    }
+
+    // A retry starts a new download task. `cancel()` has to reach that task, not the first one that already failed.
+    @MainActor
+    func testCancelStopsRetriedDownload() async {
+        defer { NetworkStubRegistry.reset() }
+        let url = URL(string: "https://example.com/binder-retry-\(UUID().uuidString).png")!
+        let initial = heldStub(url, data: Data(), statusCode: 404)
+        let context = KFImage.Context<Image>(source: .network(url))
+        context.options.retryStrategy = DelayRetryStrategy(maxRetryCount: 3, retryInterval: .seconds(0))
+        let failure = expectation(description: "The retried loading reports the cancellation")
+        context.onFailureDelegate.delegate(on: self) { _, error in
+            XCTAssertTrue(error.isTaskCancelled, "Expected a cancellation, got: \(error)")
+            failure.fulfill()
+        }
+
+        let binder = KFImage.ImageBinder()
+        binder.start(context: context)
+        await initial.waitForRequest()
+        let retried = await releaseFailureAndWaitForRetry(initial)
+        binder.cancel()
+
+        await fulfillment(of: [failure], timeout: 3)
+        await retried.waitForStoppedRequest()
+        XCTAssertEqual(retried.requestCount, 1)
+    }
+
+    // An alternative source also starts a new download task, which `cancel()` has to reach.
+    @MainActor
+    func testCancelStopsAlternativeSourceDownload() async {
+        defer { NetworkStubRegistry.reset() }
+        let url = URL(string: "https://example.com/binder-original-\(UUID().uuidString).png")!
+        stub(url, data: Data())
+        let alternativeURL = URL(string: "https://example.com/binder-alternative-\(UUID().uuidString).png")!
+        let alternativeStub = heldStub(alternativeURL, data: testImagePNGData)
+
+        let context = KFImage.Context<Image>(source: .network(url))
+        context.options.alternativeSources = [.network(alternativeURL)]
+        let failure = expectation(description: "The alternative loading reports the cancellation")
+        context.onFailureDelegate.delegate(on: self) { _, error in
+            XCTAssertTrue(error.isTaskCancelled, "Expected a cancellation, got: \(error)")
+            failure.fulfill()
+        }
+
+        let binder = KFImage.ImageBinder()
+        binder.start(context: context)
+        await alternativeStub.waitForRequest()
+        binder.cancel()
+
+        await fulfillment(of: [failure], timeout: 3)
+        await alternativeStub.waitForStoppedRequest()
+    }
+
+    // A data provider returns no download task. When it fails, the alternative source downloads, and `cancel()` has to
+    // reach that download.
+    @MainActor
+    func testCancelStopsAlternativeSourceAfterProviderFailure() async {
+        defer { NetworkStubRegistry.reset() }
+        let alternativeURL = URL(string: "https://example.com/binder-sync-alternative-\(UUID().uuidString).png")!
+        let alternativeStub = heldStub(alternativeURL, data: testImagePNGData)
+
+        let context = KFImage.Context<Image>(source: .provider(FailingImageDataProvider()))
+        context.options.alternativeSources = [.network(alternativeURL)]
+        let failure = expectation(description: "The alternative loading reports the cancellation")
+        context.onFailureDelegate.delegate(on: self) { _, error in
+            XCTAssertTrue(error.isTaskCancelled, "Expected a cancellation, got: \(error)")
+            failure.fulfill()
+        }
+
+        let binder = KFImage.ImageBinder()
+        binder.start(context: context)
+        await alternativeStub.waitForRequest()
+        binder.cancel()
+
+        await fulfillment(of: [failure], timeout: 3)
+        await alternativeStub.waitForStoppedRequest()
+    }
+
+    // Two binders share the retried download. Cancelling one of them must leave the other one loading.
+    @MainActor
+    func testCancelOneBinderKeepsSharedRetriedDownloadForOther() async {
+        defer { NetworkStubRegistry.reset() }
+        let url = URL(string: "https://example.com/binder-shared-retry-\(UUID().uuidString).png")!
+        let initial = heldStub(url, data: Data(), statusCode: 404)
+        let retry = DelayRetryStrategy(maxRetryCount: 1, retryInterval: .seconds(0))
+
+        let joined = expectation(description: "Both binders joined the original download and its retry")
+        joined.expectedFulfillmentCount = 4
+        let observer = DownloadStartObserver { _ in joined.fulfill() }
+        let cancelledContext = KFImage.Context<Image>(source: .network(url))
+        cancelledContext.options.retryStrategy = retry
+        cancelledContext.options.requestModifier = observer
+        let cancelled = expectation(description: "The cancelled binder reports the cancellation")
+        cancelledContext.onFailureDelegate.delegate(on: self) { _, error in
+            XCTAssertTrue(error.isTaskCancelled, "Expected a cancellation, got: \(error)")
+            cancelled.fulfill()
+        }
+        let keptContext = KFImage.Context<Image>(source: .network(url))
+        keptContext.options.retryStrategy = retry
+        keptContext.options.requestModifier = observer
+        let kept = expectation(description: "The other binder still loads the image")
+        keptContext.onSuccessDelegate.delegate(on: self) { _, _ in kept.fulfill() }
+
+        let cancelledBinder = KFImage.ImageBinder()
+        let keptBinder = KFImage.ImageBinder()
+        cancelledBinder.start(context: cancelledContext)
+        keptBinder.start(context: keptContext)
+        await initial.waitForRequest()
+        XCTAssertEqual(cancelledBinder.downloadTask?.sessionTask?.callbacks.count, 2)
+
+        let retried = await releaseFailureAndWaitForRetry(initial)
+        await fulfillment(of: [joined], timeout: 3)
+        XCTAssertEqual(cancelledBinder.downloadTask?.sessionTask?.callbacks.count, 2)
+
+        cancelledBinder.cancel()
+        await fulfillment(of: [cancelled], timeout: 3)
+        XCTAssertEqual(retried.stoppedRequestCount, 0)
+        XCTAssertEqual(retried.requestCount, 1)
+
+        retried.release()
+        await fulfillment(of: [kept], timeout: 3)
+        XCTAssertNotNil(keptBinder.loadedImage)
+    }
+
+    // The priority changes on appear and disappear have to reach the retried download as well.
+    @MainActor
+    func testPriorityChangesReachRetriedDownload() async {
+        defer { NetworkStubRegistry.reset() }
+        let url = URL(string: "https://example.com/binder-retry-priority-\(UUID().uuidString).png")!
+        let initial = heldStub(url, data: Data(), statusCode: 404)
+        let context = KFImage.Context<Image>(source: .network(url))
+        context.options.retryStrategy = DelayRetryStrategy(maxRetryCount: 3, retryInterval: .seconds(0))
+        context.options.downloadPriority = URLSessionTask.highPriority
+        let binder = KFImage.ImageBinder()
+        binder.start(context: context)
+        await initial.waitForRequest()
+        let retried = await releaseFailureAndWaitForRetry(initial)
+
+        let sessionTask = binder.downloadTask?.sessionTask?.task
+        XCTAssertEqual(sessionTask?.state, .running, "The binder should hold the task of the retried request.")
+        binder.reducePriorityOnDisappear()
+        XCTAssertEqual(sessionTask?.priority, URLSessionTask.lowPriority)
+        binder.restorePriorityOnAppear()
+        XCTAssertEqual(sessionTask?.priority, URLSessionTask.highPriority)
+        binder.cancel()
+        await retried.waitForStoppedRequest()
+    }
+
+    @MainActor
+    func testAlternativeInheritsReducedPriorityUntilAppear() async {
+        defer { NetworkStubRegistry.reset() }
+        let original = URL(string: "https://kingfisher.test/\(UUID())")!
+        let alternative = URL(string: "https://kingfisher.test/\(UUID())")!
+        let first = heldStub(original, data: Data(), statusCode: 404)
+        let second = heldStub(alternative, data: testImagePNGData)
+        defer { second.release() }
+
+        let context = KFImage.Context<Image>(source: .network(original))
+        context.options.alternativeSources = [.network(alternative)]
+        context.options.downloadPriority = URLSessionTask.highPriority
+        let binder = KFImage.ImageBinder()
+        binder.start(context: context)
+        await first.waitForRequest()
+        binder.reducePriorityOnDisappear()
+        XCTAssertEqual(binder.downloadTask?.sessionTask?.task.priority, URLSessionTask.lowPriority)
+
+        first.release()
+        await second.waitForRequest()
+        let task = binder.downloadTask?.sessionTask?.task
+        XCTAssertEqual(task?.currentRequest?.url, alternative)
+        XCTAssertEqual(task?.priority, URLSessionTask.lowPriority)
+        binder.restorePriorityOnAppear()
+        XCTAssertEqual(task?.priority, URLSessionTask.highPriority)
+        binder.cancel()
+    }
+
+    // A loading replaced by a restart can still start a retry later. Its task must not replace the task of the current
+    // loading, or `cancel()` would stop the wrong download.
+    @MainActor
+    func testRetryOfReplacedLoadingDoesNotReplaceCurrentTask() async {
+        defer { NetworkStubRegistry.reset() }
+        let replacedURL = URL(string: "https://example.com/binder-replaced-\(UUID().uuidString).png")!
+        stub(replacedURL, errorCode: 404)
+        let pendingRetry = LockIsolated<(@Sendable (RetryDecision) -> Void)?>(nil)
+        let failed = expectation(description: "The replaced loading waits for its retry decision")
+        let retry = RecordingRetryStrategy { _, retryHandler in
+            pendingRetry.setValue(retryHandler)
+            failed.fulfill()
+        }
+        let replacedContext = KFImage.Context<Image>(source: .network(replacedURL))
+        replacedContext.options.retryStrategy = retry
+
+        let currentURL = URL(string: "https://example.com/binder-current-\(UUID().uuidString).png")!
+        let currentStub = heldStub(currentURL, data: testImagePNGData)
+        let currentContext = KFImage.Context<Image>(source: .network(currentURL))
+
+        let binder = KFImage.ImageBinder()
+        binder.start(context: replacedContext)
+        await fulfillment(of: [failed], timeout: 3)
+        guard let retryRequest = pendingRetry.value else { return }
+
+        binder.start(context: currentContext)
+        await currentStub.waitForRequest()
+        let replacedRetriedStub = heldStub(replacedURL, data: testImagePNGData)
+        retryRequest(.retry(userInfo: nil))
+        await replacedRetriedStub.waitForRequest()
+
+        binder.cancel()
+        await currentStub.waitForStoppedRequest()
+        XCTAssertEqual(replacedRetriedStub.stoppedRequestCount, 0)
+        replacedRetriedStub.release()
+    }
+
+    // A request modifier that rejects the first URL fails it at once, so the alternative source starts before
+    // `retrieveImage` returns. The returned value must not replace the task of the alternative source.
+    @MainActor
+    func testCancelStopsAlternativeSourceStartedBeforeRetrieveReturns() async {
+        defer { NetworkStubRegistry.reset() }
+        let originalURL = URL(string: "https://example.com/binder-rejected-\(UUID().uuidString).png")!
+        let alternativeURL = URL(string: "https://example.com/binder-alternative-\(UUID().uuidString).png")!
+        let alternativeStub = heldStub(alternativeURL, data: testImagePNGData)
+        let context = KFImage.Context<Image>(source: .network(originalURL))
+        context.options.requestModifier = AnyModifier { $0.url == originalURL ? nil : $0 }
+        context.options.alternativeSources = [.network(alternativeURL)]
+        let failure = expectation(description: "The alternative loading reports the cancellation")
+        context.onFailureDelegate.delegate(on: self) { _, error in
+            XCTAssertTrue(error.isTaskCancelled, "Expected a cancellation, got: \(error)")
+            failure.fulfill()
+        }
+
+        let binder = KFImage.ImageBinder()
+        binder.start(context: context)
+        await alternativeStub.waitForRequest()
+        binder.cancel()
+
+        await fulfillment(of: [failure], timeout: 3)
+        await alternativeStub.waitForStoppedRequest()
     }
 
     @MainActor

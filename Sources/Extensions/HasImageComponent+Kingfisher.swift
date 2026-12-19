@@ -95,6 +95,7 @@ struct TaskPropertyAccessor<Object: AnyObject>: Sendable {
     let setTaskIdentifier: @Sendable @MainActor (KingfisherWrapper<Object>, Source.Identifier.Value?) -> Void
     let getTaskIdentifier: @Sendable @MainActor (KingfisherWrapper<Object>) -> Source.Identifier.Value?
     let setTask: @Sendable @MainActor (KingfisherWrapper<Object>, DownloadTask?) -> Void
+    let getTask: @Sendable @MainActor (KingfisherWrapper<Object>) -> DownloadTask?
     let getCancellationToken: @Sendable @MainActor (KingfisherWrapper<Object>) -> CancellationToken?
     let setCancellationToken: @Sendable @MainActor (KingfisherWrapper<Object>, CancellationToken) -> Void
 }
@@ -381,6 +382,7 @@ extension KingfisherWrapper where Base: KingfisherImageSettable {
                 setTask: { wrapper, task in
                     wrapper.imageTask = task
                 },
+                getTask: { $0.imageTask },
                 getCancellationToken: { wrapper in
                     wrapper.cancellationToken
                 },
@@ -442,13 +444,23 @@ extension KingfisherWrapper where Base: AnyObject {
         // The accessors receive the target when they run, so escaping download callbacks only
         // retain this weak box and do not extend the target's lifetime.
         let weakBase = WeakBox(base)
+
+        // Button states have separate identifiers but share the task used for cancellation.
+        let ownsTask: @MainActor @Sendable (KingfisherWrapper<Base>) -> Bool = { wrapper in
+            taskAccessor.getTaskIdentifier(wrapper) == issuedIdentifier &&
+                taskAccessor.getCancellationToken(wrapper) === token
+        }
+
+        taskAccessor.setTask(self, nil)
         let task = KingfisherManager.shared.retrieveImage(
             with: source,
             options: finalOptions,
             downloadTaskUpdated: { task in
-                Task { @MainActor in
+                CallbackQueueMain.currentOrAsync {
                     guard let base = weakBase.value else { return }
-                    taskAccessor.setTask(.init(base), task)
+                    let wrapper = KingfisherWrapper(base)
+                    guard ownsTask(wrapper) else { return }
+                    taskAccessor.setTask(wrapper, task)
                 }
             },
             progressiveImageSetter: { image in
@@ -476,7 +488,9 @@ extension KingfisherWrapper where Base: AnyObject {
                         return
                     }
 
-                    taskAccessor.setTask(wrapper, nil)
+                    if taskAccessor.getCancellationToken(wrapper) === token {
+                        taskAccessor.setTask(wrapper, nil)
+                    }
                     taskAccessor.setTaskIdentifier(wrapper, nil)
 
                     switch result {
@@ -491,7 +505,10 @@ extension KingfisherWrapper where Base: AnyObject {
                 }
             }
         )
-        taskAccessor.setTask(self, task)
+        // A synchronous failure can start an alternative before retrieveImage returns.
+        if ownsTask(self), taskAccessor.getTask(self) == nil {
+            taskAccessor.setTask(self, task)
+        }
         return task
     }
 }

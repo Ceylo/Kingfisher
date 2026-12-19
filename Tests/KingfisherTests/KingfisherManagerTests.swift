@@ -27,43 +27,6 @@
 import XCTest
 @testable import Kingfisher
 
-actor CallingChecker {
-    var called = false
-    func mark() {
-        called = true
-    }
-    
-    func checkCancelBehavior(
-        stub: NetworkStub,
-        block: @escaping () async throws -> Void
-    ) async throws {
-        let task = Task {
-            do {
-                _ = try await block()
-                XCTFail()
-            } catch {
-                mark()
-                if let error = error as? KingfisherError {
-                    let isExpectedCancellation: Bool
-                    if case .requestError(reason: .asyncTaskContextCancelled) = error {
-                        isExpectedCancellation = true
-                    } else {
-                        isExpectedCancellation = error.isTaskCancelled
-                    }
-                    XCTAssertTrue(isExpectedCancellation)
-                } else {
-                    XCTAssertTrue(error is CancellationError)
-                }
-            }
-        }
-        await stub.waitForRequest()
-        task.cancel()
-        await stub.waitForStoppedRequest()
-        await task.value
-        XCTAssertTrue(called)
-    }
-}
-
 class KingfisherManagerTests: XCTestCase {
     
     var manager: KingfisherManager!
@@ -308,115 +271,50 @@ class KingfisherManagerTests: XCTestCase {
         let url = testURLs[0]
         let stub = heldStub(url, data: testImageData, length: 123)
 
-        let checker = CallingChecker()
-        try await checker.checkCancelBehavior(stub: stub) {
+        await checkCancellation(of: stub) {
             _ = try await self.manager.retrieveImage(with: url)
         }
     }
     
-    /// Test to reproduce the Swift Task Continuation Misuse issue
-    /// This test verifies that continuations are properly resumed even under rapid cancellation scenarios
-    /// 
-    /// NOTE: Single test run may not reproduce the issue, but running this test repeatedly 
-    /// (e.g., 100 times in Xcode) will almost certainly trigger the SWIFT TASK CONTINUATION MISUSE warning.
-    /// This confirms the existence of a race condition in the async retrieveImage implementation.
-    func testRetrieveImageContinuationMisuseReproduction() async throws {
-        let url = testURLs[0]
-        let stub = heldStub(url, data: testImageData, length: 123)
-        
-        // Create multiple concurrent tasks that are cancelled quickly
-        // This should reproduce the continuation leak scenario
-        let taskCount = 50 // Increased to make race condition more likely
-        var tasks: [Task<Void, Never>] = []
-        
-        for i in 0..<taskCount {
+    func testRetrieveImageContinuationMisuseReproduction() async {
+        let url = URL(string: "https://example.com/cancel-\(UUID()).png")!
+        let stub = heldStub(url, data: testImageData)
+        defer { stub.release() }
+
+        let cancelled = expectation(description: "Each retrieval resumes with a cancellation")
+        cancelled.expectedFulfillmentCount = 50
+        let manager = self.manager!
+        for _ in 0..<cancelled.expectedFulfillmentCount {
             let task = Task {
-                do {
-                    _ = try await self.manager.retrieveImage(with: url)
-                    // If we reach here without cancellation, something is wrong
-                    print("Task \(i) completed without cancellation - unexpected")
-                } catch {
-                    // This should be a cancellation error
-                    if let kfError = error as? KingfisherError, kfError.isTaskCancelled {
-                        // Expected cancellation
-                    } else if error is CancellationError {
-                        // Expected cancellation
-                    } else {
-                        print("Task \(i) failed with unexpected error: \(error)")
-                    }
-                }
+                await assertCancelled { _ = try await manager.retrieveImage(with: url) }
+                cancelled.fulfill()
             }
-            tasks.append(task)
-            
-            // Cancel immediately after creation to create race conditions
             task.cancel()
-            
-            // Add a tiny delay to create more variation in timing
-            if i % 5 == 0 {
-                try await Task.sleep(nanoseconds: NSEC_PER_SEC / 1000) // 1ms
-            }
         }
-        
-        // Wait a bit to ensure all tasks have had a chance to start and be cancelled
-        try await Task.sleep(nanoseconds: NSEC_PER_SEC / 10) // 100ms
-        
-        // Complete the stub to allow any pending operations to finish
-        stub.release()
-        
-        // Wait for all tasks to complete
-        for task in tasks {
-            await task.value
-        }
-        
-        // If we get here without hanging, the continuation handling is working correctly
-        // The test passes if no SWIFT TASK CONTINUATION MISUSE warning is printed to console
+        await fulfillment(of: [cancelled], timeout: 3)
     }
-    
-    /// Another test that creates a more specific race condition scenario
-    /// This test checks the exact timing described in the issue
-    /// 
-    /// NOTE: Like the previous test, run this repeatedly to increase chances of reproducing the issue.
-    func testRetrieveImageRaceConditionSpecific() async throws {
-        let url = testURLs[0]
-        let stub = heldStub(url, data: testImageData, length: 5000) // Longer delay
-        
-        // This creates the specific race condition:
-        // 1. Task starts
-        // 2. Gets to the withCheckedThrowingContinuation
-        // 3. Cancel happens before the inner retrieveImage call completes setup
-        let task = Task {
-            do {
-                _ = try await self.manager.retrieveImage(with: url)
-                XCTFail("Task should have been cancelled")
-            } catch {
-                // Should be cancelled
-                if let error = error as? KingfisherError {
-                    let isExpectedCancellation: Bool
-                    if case .requestError(reason: .asyncTaskContextCancelled) = error {
-                        isExpectedCancellation = true
-                    } else {
-                        isExpectedCancellation = error.isTaskCancelled
-                    }
-                    XCTAssertTrue(isExpectedCancellation)
-                } else {
-                    XCTAssertTrue(error is CancellationError)
-                }
-            }
+
+    func testRetrieveImageRaceConditionSpecific() async {
+        let url = URL(string: "https://example.com/cancel-during-setup-\(UUID()).png")!
+        let stub = heldStub(url, data: testImageData)
+        defer { stub.release() }
+
+        // The synchronous modifier runs inside the continuation, before retrieveImage returns its task.
+        let modifier = AnyModifier { request in
+            withUnsafeCurrentTask { $0?.cancel() }
+            return request
         }
-        
-        // Very short delay to let the task start but not complete
-        try await Task.sleep(nanoseconds: NSEC_PER_SEC / 1000) // 1ms
-        
-        // Cancel before the network stub is triggered
-        task.cancel()
-        
-        // Now trigger the network response
-        stub.release()
-        
-        // Wait for the task to complete
-        await task.value
+        let manager = self.manager!
+        let cancelled = expectation(description: "Cancelled during request setup")
+        Task {
+            await assertCancelled {
+                _ = try await manager.retrieveImage(with: url, options: [.requestModifier(modifier)])
+            }
+            cancelled.fulfill()
+        }
+        await fulfillment(of: [cancelled], timeout: 3)
     }
-    
+
     func testSuccessCompletionHandlerRunningOnMainQueueByDefault() {
         let progressExpectation = expectation(description: "progressBlock running on main queue")
         let completionExpectation = expectation(description: "completionHandler running on main queue")
@@ -705,6 +603,162 @@ class KingfisherManagerTests: XCTestCase {
         waitForExpectations(timeout: 3, handler: nil)
     }
     
+    func testRetrieveImageReturnsTaskWhenProcessingOriginalImage() {
+        let exp = expectation(description: #function)
+        let url = testURLs[0]
+        let processor = SimpleProcessor()
+
+        manager.cache.store(testImage, original: testImageData, forKey: url.cacheKey, toDisk: true) { _ in
+            let task = self.manager.retrieveImage(with: url, options: [.processor(processor)]) { result in
+                XCTAssertNotNil(result.value?.image)
+                XCTAssertTrue(processor.processed)
+                exp.fulfill()
+            }
+            // Processing the cached original can be cancelled, so a task is returned for it.
+            XCTAssertNotNil(task)
+        }
+        waitForExpectations(timeout: 3, handler: nil)
+    }
+
+    func testCancellingTaskWhileProcessingOriginalImageReportsCancellation() {
+        let url = testURLs[0]
+        storeOriginalImage(for: url)
+        let processor = BlockingProcessor(processingStarted: expectation(description: "processing started"))
+        addTeardownBlock { processor.finish() }
+
+        let completion = expectation(description: #function)
+        let task = manager.retrieveImage(with: url, options: [.processor(processor)]) { result in
+            XCTAssertNil(result.value)
+            XCTAssertTrue(result.error?.isTaskCancelled ?? false, "Expected a cancellation, got: \(result)")
+            completion.fulfill()
+        }
+        XCTAssertNotNil(task)
+
+        wait(for: [processor.processingStarted], timeout: 3)
+        task?.cancel()
+        processor.finish()
+        wait(for: [completion], timeout: 3)
+
+        let cached = manager.cache.imageCachedType(forKey: url.cacheKey, processorIdentifier: processor.identifier)
+        XCTAssertFalse(cached.cached, "The processed image of a cancelled request should not be cached")
+    }
+
+    func testCancellingTaskWhileProcessingOriginalImageWithAsyncCacheTypeCheckReportsCancellation() {
+        let url = testURLs[0]
+        storeOriginalImage(for: url)
+        manager.cache.clearMemoryCache()
+        let processor = BlockingProcessor(processingStarted: expectation(description: "processing started"))
+        addTeardownBlock { processor.finish() }
+
+        let completion = expectation(description: #function)
+        let task = manager.retrieveImage(
+            with: url, options: [.processor(processor), .asyncCacheTypeCheck]
+        ) { result in
+            XCTAssertNil(result.value)
+            XCTAssertTrue(result.error?.isTaskCancelled ?? false, "Expected a cancellation, got: \(result)")
+            completion.fulfill()
+        }
+        XCTAssertNotNil(task)
+
+        wait(for: [processor.processingStarted], timeout: 3)
+        task?.cancel()
+        processor.finish()
+        wait(for: [completion], timeout: 3)
+    }
+
+    func testCancellingTaskWhileProcessingOriginalImageReportsCancellationWhenProcessorFails() {
+        let url = testURLs[0]
+        storeOriginalImage(for: url)
+        let alternativeURL = URL(string: "https://kingfisher.test/manager-cancel-reprocessing-alternative")!
+        let alternativeStub = stub(alternativeURL, data: testImageData)
+        let processor = BlockingProcessor(processingStarted: expectation(description: "processing started"), fails: true)
+        addTeardownBlock { processor.finish() }
+
+        let completion = expectation(description: #function)
+        let task = manager.retrieveImage(
+            with: url, options: [.processor(processor), .alternativeSources([.network(alternativeURL)])]
+        ) { result in
+            XCTAssertNil(result.value)
+            XCTAssertTrue(result.error?.isTaskCancelled ?? false, "Expected a cancellation, got: \(result)")
+            completion.fulfill()
+        }
+        XCTAssertNotNil(task)
+
+        wait(for: [processor.processingStarted], timeout: 3)
+        task?.cancel()
+        processor.finish()
+        wait(for: [completion], timeout: 3)
+
+        // A cancelled request must not move on to its alternative sources.
+        XCTAssertEqual(alternativeStub.requestCount, 0)
+    }
+
+    func testAsyncCancellationStopsAlternativeAfterSynchronousOriginalProcessingFailure() async throws {
+        let manager = self.manager!
+        let original = testURLs[0]
+        let alternative = testURLs[1]
+        try await manager.cache.store(testImage, forKey: original.cacheKey, toDisk: false)
+        let download = heldStub(alternative, data: testImageData)
+        defer { download.release() }
+
+        // Reject the cached image inline so the alternative starts before the initial task is returned.
+        let processor = GeneralProcessor(identifier: "data-only") { item, options in
+            guard case .data = item else { return nil }
+            return DefaultImageProcessor.default.process(item: item, options: options)
+        }
+        let task = Task {
+            try await manager.retrieveImage(with: original, options: [
+                .processor(processor), .processingQueue(.untouch), .callbackQueue(.untouch),
+                .alternativeSources([.network(alternative)])
+            ])
+        }
+
+        await download.waitForRequest()
+        task.cancel()
+        await download.waitForStoppedRequest()
+        download.release()
+        do {
+            _ = try await task.value
+            XCTFail("The cancelled request delivered the alternative image.")
+        } catch let error as KingfisherError {
+            XCTAssertTrue(error.isTaskCancelled, "Expected cancellation, got \(error)")
+        }
+    }
+
+    func testCancellingTaskStopsDownloadWhenCachedOriginalCannotBeProcessed() {
+        let url = testURLs[0]
+        let processor = SimpleProcessor()
+
+        // Only corrupt data is cached as the original, so processing it fails and the image is downloaded instead.
+        let stored = expectation(description: "corrupt original stored")
+        manager.cache.storeToDisk(Data("not an image".utf8), forKey: url.cacheKey) { _ in stored.fulfill() }
+        wait(for: [stored], timeout: 3)
+
+        let downloadStub = heldStub(url, data: testImageData)
+        addTeardownBlock { downloadStub.release() }
+
+        let completion = expectation(description: #function)
+        let task = manager.retrieveImage(with: url, options: [.processor(processor)]) { result in
+            XCTAssertNil(result.value)
+            XCTAssertTrue(result.error?.isTaskCancelled ?? false, "Expected a cancellation, got: \(result)")
+            completion.fulfill()
+        }
+        XCTAssertNotNil(task)
+
+        wait(for: [downloadStub.requestExpectation()], timeout: 3)
+        task?.cancel()
+        wait(for: [downloadStub.stoppedRequestExpectation(), completion], timeout: 3)
+    }
+
+    /// Stores the test image as the unprocessed original of `url`, in memory and on disk.
+    private func storeOriginalImage(for url: URL) {
+        let stored = expectation(description: "original image stored")
+        manager.cache.store(testImage, original: testImageData, forKey: url.cacheKey, toDisk: true) { _ in
+            stored.fulfill()
+        }
+        wait(for: [stored], timeout: 3)
+    }
+
     func testFailingProcessOnOriginalImage() {
         let exp = expectation(description: #function)
         let url = testURLs[0]
@@ -1642,10 +1696,9 @@ class KingfisherManagerTests: XCTestCase {
             XCTAssertEqual(count, 1, "Callback should not be invoked again.")
             XCTAssertNotNil(result.value?.image)
 
+            XCTAssertEqual(task.value?.sessionTask?.containsCallbacks, false)
             task.value?.cancel()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                exp.fulfill()
-            }
+            DispatchQueue.main.async { exp.fulfill() }
         }
 
         task.setValue(t)
@@ -2429,10 +2482,9 @@ class KingfisherManagerTests: XCTestCase {
         }
         XCTAssertNotNil(task, "asyncCacheTypeCheck path should return a task shell synchronously.")
 
-        wait(for: [downloadStartedExp], timeout: 2)
+        wait(for: [downloadStartedExp, stub.requestExpectation()], timeout: 2)
         task?.cancel()
-        stub.release()
-        wait(for: [completionExp], timeout: 5)
+        wait(for: [completionExp, stub.stoppedRequestExpectation()], timeout: 5)
     }
 
     func testRetrieveImageWithAsyncCacheTypeCheckHonoursOnlyFromCache() {
@@ -2490,14 +2542,8 @@ class KingfisherManagerTests: XCTestCase {
     }
 
     func testRetrieveImageWithAsyncCacheTypeCheckCancelsProviderBackedShell() {
-        let providerStarted = expectation(description: "\(#function) provider started")
         let completionExp = expectation(description: "\(#function) completion")
-
-        let provider = AsyncCacheTypeCheckProvider(
-            cacheKey: "provider-\(UUID().uuidString)",
-            payload: testImageData,
-            onStart: { providerStarted.fulfill() }
-        )
+        let provider = CancellableImageDataProvider()
 
         let task = manager.retrieveImage(with: .provider(provider), options: [.asyncCacheTypeCheck]) { result in
             switch result {
@@ -2514,9 +2560,9 @@ class KingfisherManagerTests: XCTestCase {
         }
 
         XCTAssertNotNil(task, "asyncCacheTypeCheck should still return a cancellable shell for provider sources.")
-        wait(for: [providerStarted], timeout: 2)
+        wait(for: [provider.started], timeout: 2)
         task?.cancel()
-        wait(for: [completionExp], timeout: 2)
+        wait(for: [provider.cancelled, completionExp], timeout: 2)
     }
 
     func testRetrieveImageWithAsyncCacheTypeCheckCancelsAsyncRequestModifierShell() {
@@ -2545,10 +2591,9 @@ class KingfisherManagerTests: XCTestCase {
         }
 
         XCTAssertNotNil(task, "asyncCacheTypeCheck should always return a shell synchronously.")
-        wait(for: [downloadStarted], timeout: 2)
+        wait(for: [downloadStarted, heldResponse.requestExpectation()], timeout: 2)
         task?.cancel()
-        heldResponse.release()
-        wait(for: [completionExp], timeout: 2)
+        wait(for: [completionExp, heldResponse.stoppedRequestExpectation()], timeout: 2)
     }
 
     func testRetrieveImageWithAsyncCacheTypeCheckCancelsImmediately() {
@@ -2667,7 +2712,7 @@ class KingfisherManagerTests: XCTestCase {
                 cancelledExp.fulfill()
             }
             wait(for: [downloadStarted], timeout: 2)
-            XCTAssertTrue(delegate.waitUntilSessionTaskStarted())
+            wait(for: [heldResponse.requestExpectation()], timeout: 2)
 
             // Without the async cache type check, this request joins the running download synchronously.
             let otherTask = manager.retrieveImage(with: url) { result in
@@ -3232,24 +3277,6 @@ final class SimpleProcessor: ImageProcessor, @unchecked Sendable {
     }
 }
 
-private final class AsyncCacheTypeCheckProvider: ImageDataProvider, @unchecked Sendable {
-    let cacheKey: String
-    private let payload: Data
-    private let onStart: @Sendable () -> Void
-
-    init(cacheKey: String, payload: Data, onStart: @escaping @Sendable () -> Void) {
-        self.cacheKey = cacheKey
-        self.payload = payload
-        self.onStart = onStart
-    }
-
-    func data() async throws -> Data {
-        onStart()
-        try await Task.sleep(nanoseconds: 1_000_000_000)
-        return payload
-    }
-}
-
 private final class ImmediateFailureImageDownloader: ImageDownloader, @unchecked Sendable {
     private var sessions = [URLSession]()
 
@@ -3266,6 +3293,34 @@ private final class ImmediateFailureImageDownloader: ImageDownloader, @unchecked
             reason: .processingFailed(processor: DefaultImageProcessor.default, item: .data(Data()))
         )))
         return task
+    }
+}
+
+/// Holds `process(item:options:)` until `finish()` is called, so a test can act while processing is running.
+final class BlockingProcessor: ImageProcessor, @unchecked Sendable {
+    let identifier = "com.onevcat.Kingfisher.test.BlockingProcessor"
+
+    /// Fulfilled when processing starts.
+    let processingStarted: XCTestExpectation
+    /// When `true`, processing fails by returning `nil` once it is allowed to finish.
+    let fails: Bool
+    private let processingAllowedToFinish = DispatchSemaphore(value: 0)
+
+    init(processingStarted: XCTestExpectation, fails: Bool = false) {
+        processingStarted.assertForOverFulfill = false
+        self.processingStarted = processingStarted
+        self.fails = fails
+    }
+
+    func process(item: ImageProcessItem, options: KingfisherParsedOptionsInfo) -> KFCrossPlatformImage? {
+        processingStarted.fulfill()
+        processingAllowedToFinish.wait()
+        if fails { return nil }
+        return DefaultImageProcessor.default.process(item: item, options: options)
+    }
+
+    func finish() {
+        processingAllowedToFinish.signal()
     }
 }
 

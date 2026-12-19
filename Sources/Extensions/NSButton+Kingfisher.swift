@@ -128,6 +128,7 @@ extension KingfisherWrapper where Base: NSButton {
                 setTask: { wrapper, task in
                     wrapper.imageTask = task
                 },
+                getTask: { $0.imageTask },
                 getCancellationToken: { wrapper in
                     wrapper.imageCancellationToken
                 },
@@ -232,6 +233,7 @@ extension KingfisherWrapper where Base: NSButton {
                 setTask: { wrapper, task in
                     wrapper.alternateImageTask = task
                 },
+                getTask: { $0.alternateImageTask },
                 getCancellationToken: { wrapper in
                     wrapper.alternateImageCancellationToken
                 },

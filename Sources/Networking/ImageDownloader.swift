@@ -249,13 +249,14 @@ final class CancellationDownloadTask: @unchecked Sendable {
     private var task: DownloadTask?
     private var isCancelled = false
 
-    func setTask(_ task: DownloadTask?) {
+    func setTask(_ task: DownloadTask?, onlyIfUnset: Bool = false) {
         guard let task else { return }
 
-        lock.lock()
-        self.task = task
-        let shouldCancel = isCancelled
-        lock.unlock()
+        let shouldCancel = lock.withLock {
+            if onlyIfUnset && self.task != nil { return false }
+            self.task = task
+            return isCancelled
+        }
 
         if shouldCancel { task.cancel() }
     }
@@ -496,22 +497,21 @@ open class ImageDownloader: @unchecked Sendable {
     private func addDownloadTask(
         context: DownloadingContext,
         callback: SessionDataTask.TaskCallback
-    ) -> DownloadTask
+    ) -> (DownloadTask, taskToResume: SessionDataTask?)
     {
         lock.lock()
         defer { lock.unlock() }
 
-        // Ready to start download. Add it to session task manager (`sessionHandler`)
-        let downloadTask: DownloadTask
         if let existingTask = sessionDelegate.task(for: context.url),
-           let existingDownloadTask = sessionDelegate.append(existingTask, callback: callback)
+           let downloadTask = sessionDelegate.append(existingTask, callback: callback)
         {
-            downloadTask = existingDownloadTask
-        } else {
-            let sessionDataTask = session.dataTask(with: context.request)
-            downloadTask = sessionDelegate.add(sessionDataTask, url: context.url, callback: callback)
+            return (downloadTask, nil)
         }
-        return downloadTask
+
+        // Install the completion handler before another subscriber can join or cancel the task.
+        let task = makeSessionTask(context: context)
+        let downloadTask = sessionDelegate.add(task, url: context.url, callback: callback)
+        return (downloadTask, task)
     }
 
     private func reportWillDownloadImage(url: URL, request: URLRequest) {
@@ -549,13 +549,20 @@ open class ImageDownloader: @unchecked Sendable {
         beforeTaskResume: ((DownloadTask) -> Void)? = nil
     ) -> DownloadTask
     {
-        let downloadTask = addDownloadTask(context: context, callback: callback)
+        let (downloadTask, taskToResume) = addDownloadTask(context: context, callback: callback)
 
-        guard let sessionTask = downloadTask.sessionTask, !sessionTask.started else {
-            beforeTaskResume?(downloadTask)
-            return downloadTask
+        // The start hook can itself add a subscriber. Only the creator can resume the shared task,
+        // and it must do so after the hook returns.
+        beforeTaskResume?(downloadTask)
+        if let taskToResume {
+            reportWillDownloadImage(url: context.url, request: context.request)
+            taskToResume.resume()
         }
+        return downloadTask
+    }
 
+    private func makeSessionTask(context: DownloadingContext) -> SessionDataTask {
+        let sessionTask = SessionDataTask(task: session.dataTask(with: context.request))
         // Capturing `context` keeps its options alive, and their request modifier can retain this task.
         let url = context.url
         sessionTask.onTaskDone.delegate(on: self) { [weak sessionTask] (self, done) in
@@ -601,14 +608,7 @@ open class ImageDownloader: @unchecked Sendable {
                 }
             }
         }
-
-        // Ensure `beforeTaskResume` runs before `resume()`. Some stubbing layers may complete the request
-        // synchronously during `resume()`, so any "task started" callback should be invoked before that.
-        beforeTaskResume?(downloadTask)
-
-        reportWillDownloadImage(url: context.url, request: context.request)
-        sessionTask.resume()
-        return downloadTask
+        return sessionTask
     }
 
     // MARK: Downloading Task
